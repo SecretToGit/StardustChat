@@ -27,6 +27,10 @@ import {
   type UIMessage,
 } from 'ai';
 import { resolveModel } from '@/lib/models';
+// 从预设清单里取出「这个角色对应的系统指令」。
+// 这里 import 的是同一份纯数据，没有任何服务端专有逻辑，
+// 所以客户端 import 它也不会泄露 key（key 只由 lib/models.ts 在服务端读）。
+import { instructionsOf } from '@/lib/presets';
 
 export const maxDuration = 30;
 
@@ -42,20 +46,30 @@ function textOf(message: UIMessage) {
     .join('');
 }
 
-/** 从最新消息往回保留，超预算就停；并保证第一条不是孤立的 assistant 回复 */
-function truncate(messages: UIMessage[]) {
+/**
+ * 从最新消息往回保留，超预算就停；并保证第一条不是孤立的 assistant 回复。
+ *
+ * 【budget 参数是干什么的】
+ * 原来这里写死用 MAX_CONTEXT_CHARS（12000 字符）。改成可传参，默认还是 12000，
+ * 所以现在的普通聊天完全不受影响。
+ * 为什么现在就要留这个口子：以后做「多模型圆桌讨论」，多个 AI 的发言会拼成
+ * 很长的历史，需要按「轮」而不是按字符保留，那时会传一个不同的预算进来。
+ * 它不是空壳参数 —— 下面两处 if 真的在用 budget 做判断。
+ */
+function truncate(messages: UIMessage[], budget = MAX_CONTEXT_CHARS) {
   const kept: UIMessage[] = [];
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const next = chars + textOf(messages[i]).length;
-    if (next > MAX_CONTEXT_CHARS && kept.length > 0) break;
+    if (next > budget && kept.length > 0) break;
     kept.unshift(messages[i]);
     chars = next;
-    if (next > MAX_CONTEXT_CHARS) break;
+    if (next > budget) break;
   }
   while (kept.length > 0 && kept[0].role !== 'user') kept.shift();
   return kept;
 }
+
 
 /**
  * explain(error, timedOut)：把各种错误翻译成用户能看懂的一句话。
@@ -91,8 +105,9 @@ export async function POST(req: Request) {
   let timedOut = false;
   const explainError = (error: unknown) => explain(error, timedOut);
 
-  // ① 解析请求体。格式不对就 400，别把裸异常抛给浏览器。
-  let payload: { messages?: UIMessage[]; model?: string };
+    // preset 是可选的：老版本页面不传它，就落回默认角色，不会报错
+  let payload: { messages?: UIMessage[]; model?: string; preset?: string };
+
   try {
     payload = await req.json();
   } catch {
@@ -100,6 +115,9 @@ export async function POST(req: Request) {
   }
   const messages = payload.messages ?? [];
   const model = payload.model ?? '';
+    // 没传就存空字符串，交给 instructionsOf 兜底成「通用助手」
+  const preset = payload.preset ?? '';
+
 
   // ② 裁剪历史。context 为空说明历史全是 assistant（异常数据），
   //    继续发给模型只会拿到一个看不懂的 400，直接在这里挡住。
@@ -130,7 +148,9 @@ export async function POST(req: Request) {
   // ⑤ 发起流式调用
   const result = streamText({
     model: modelInstance,
-    instructions: '你是一个简洁的技术助手。',
+       // 原来是写死的一句话，现在按前端传来的 preset 去 PRESETS 里查。
+    // 传了不认识的 id（篡改请求、旧缓存）会自动退回默认角色，不会抛错。
+    instructions: instructionsOf(preset),
     messages: await convertToModelMessages(context),
     abortSignal: AbortSignal.any([req.signal, timeout]),
   });
@@ -140,6 +160,13 @@ export async function POST(req: Request) {
   return createUIMessageStreamResponse({
     stream: toUIMessageStream({
       stream: result.stream,
+           // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
+      // 拼进流里发给前端，前端会把它存到 message.metadata 上。
+      // metrics 里除 usage 外，现在多带两个字段：
+      //   model  这个请求用的是哪家厂商（存英文代号，如 deepseek）
+      //   preset 用的是哪个角色（如 translate）
+      // 为什么现在就要存：以后做「多模型并排」和「圆桌讨论」时，
+      // 需要靠这两个字段区分「这句话是谁、用什么身份说的」。
       messageMetadata: ({ part }) =>
         part.type === 'finish'
           ? {
@@ -148,8 +175,11 @@ export async function POST(req: Request) {
                 outputTokens: part.totalUsage.outputTokens,
                 totalTokens: part.totalUsage.totalTokens,
               },
+              model,
+              preset,
             }
           : undefined,
+
       onError: explainError,
     }),
     headers,

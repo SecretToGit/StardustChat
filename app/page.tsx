@@ -53,6 +53,10 @@ import { DefaultChatTransport, type UIMessage } from 'ai';
 // 自己写的 Markdown 渲染组件：把模型返回的 Markdown 源码变成带样式的标题/列表/代码块。
 // 路径里的 @/ 指向项目根目录（tsconfig.json 的 paths 已配置）。
 import { Markdown } from '@/components/markdown';
+// 预设角色清单：PRESETS 是下拉框的选项，DEFAULT_PRESET_ID 是初始值。
+// route.ts 用的是同一份文件，保证前后端认的是同一批 id，不会写岔。
+import { PRESETS, DEFAULT_PRESET_ID } from '@/lib/presets';
+
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
 
@@ -64,12 +68,27 @@ type ChatSession = { id: string; title: string; updatedAt: number };
 
 /**
  * 挂在「一条助手消息」上的额外信息（metadata）。
- * 服务端在生成结束时把 token 用量塞进这里，随流一起传回来。
- * 字段都是 number | undefined：有些厂商不返回用量，那就是 undefined。
+ * 服务端在生成结束时把这些塞进流里，随消息传回前端并一起存进 localStorage。
+ *
+ * 【为什么每个字段都带问号（可选）】
+ *   ① 有些厂商不返回 token 用量，那就是 undefined；
+ *   ② 更重要：这里在给以后的多模型功能预留位置。
+ *      你现在浏览器里存着的旧会话，消息里压根没有 model/round/preset，
+ *      加了问号才不会一读历史就报错（缺了就是 undefined）。
+ *
+ * 【三个新字段各自干什么】
+ *   model  这条回答是哪个厂商生成的 —— 以后「多模型并排」靠它区分谁是谁
+ *   round  第几轮发言 —— 以后「圆桌讨论」靠它把同一轮的话归到一起
+ *   preset 生成这条回答时用的哪个角色 —— 切角色不回溯历史，
+ *          留着它才能在界面上标出「这条是翻译模式答的」
  */
 type ChatMetadata = {
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+  model?: string;
+  round?: number;
+  preset?: string;
 };
+
 
 /** 把上面的 metadata 类型「贴」到标准消息类型上，这样写 message.metadata.usage 才有提示 */
 type ChatUIMessage = UIMessage<ChatMetadata>;
@@ -84,6 +103,13 @@ const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
 const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
+/**
+ * presetLabel(id)：把预设 id 翻译成中文名，用来在消息下方标「这条是哪个角色答的」。
+ * 找不到就返回空字符串 —— 早期存下来的消息没有 preset 字段，界面上自然不显示。
+ * 写成一个纯函数放组件外面，因为它不需要任何状态，每次重新创建反而浪费。
+ */
+const presetLabel = (id?: string) => PRESETS.find(p => p.id === id)?.label ?? '';
+
 
 /**
  * textOf(message)：把一条消息里所有文本片段拼成一个字符串。
@@ -113,9 +139,12 @@ export default function Home() {
   const [input, setInput] = useState('');                    // 输入框里当前的文字
   const [options, setOptions] = useState<ModelOption[]>([]); // 可用的厂商列表
   const [selected, setSelected] = useState('deepseek');       // 下拉框当前选中的厂商
+  const [preset, setPreset] = useState(DEFAULT_PRESET_ID);     // 选中的角色（只影响之后新发的消息）
+
   const [sessions, setSessions] = useState<ChatSession[]>([]); // 左侧会话列表
   const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
   const [ttft, setTtft] = useState<number | null>(null);     // 首字延迟（毫秒），null = 还没测到
+  const [copiedId, setCopiedId] = useState('');                // 刚复制过的那条消息 id，用来把按钮临时变成「已复制」
 
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
@@ -303,7 +332,11 @@ export default function Home() {
     clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
     startedAtRef.current = performance.now();
     setTtft(null);
-    void sendMessage({ text }, { body: { model: selected } });
+      // body 里的字段会原样进 POST /api/chat 的请求体。
+    // preset 和 model 一样，必须在每次 sendMessage 时传 ——
+    // 它不属于 transport 的配置，不传服务端就收不到。
+    void sendMessage({ text }, { body: { model: selected, preset } });
+
     setInput('');
     setSessions(prev => prev.map(s => s.id === activeId
       ? { ...s, title: s.title === '新会话' ? titleOf(text) : s.title, updatedAt: Date.now() }
@@ -321,8 +354,34 @@ export default function Home() {
     clearError();
     startedAtRef.current = performance.now();
     setTtft(null);
-    void regenerate({ body: { model: selected } });
+        // ⚠️ 这里最容易漏：regenerate 是「重发上一轮」，
+    // 如果只传 model 不传 preset，用户选了「翻译」重试出来的却是通用助手。
+    // 两个调用点必须同时改，否则会出现「同样的消息，重试前后风格不一样」。
+    void regenerate({ body: { model: selected, preset } });
+
   }
+    /**
+   * copyMessage(message)：把一条助手消息的纯文本复制到剪贴板。
+   *
+   * 复制的是「Markdown 原文」而不是屏幕上的样子：
+   * textOf() 只是把 parts 里的 text 拼起来，所以 # 标题、``` 代码块这些符号都在。
+   * 这样粘到笔记软件或 GitHub 里还能保留结构，比复制一堆纯字更有用。
+   *
+   * navigator.clipboard 只在「安全上下文」可用（https 或 localhost）。
+   * 如果用户是用 http://192.168.x.x 这种地址打开的，会走进 catch，
+   * 这时不弹窗打扰，只在控制台留一条，按钮文字保持原样。
+   */
+  async function copyMessage(message: ChatUIMessage) {
+    try {
+      await navigator.clipboard.writeText(textOf(message));
+      setCopiedId(message.id);
+      // 1.5 秒后恢复成「复制全文」，给用户一个「点到了」的反馈
+      setTimeout(() => setCopiedId(''), 1500);
+    } catch {
+      console.warn('复制失败：当前页面不在安全上下文，浏览器不允许访问剪贴板。');
+    }
+  }
+
 
 
   /**
@@ -428,11 +487,27 @@ export default function Home() {
             </div>
           ))}
         </div>
-        <select value={selected} onChange={e => setSelected(e.target.value)}
-          className="rounded border px-2 py-1 text-sm">
-          {options.length === 0 && <option value={selected}>加载中…</option>}
-          {options.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
-        </select>
+               {/* 角色：决定「用哪种身份回答」，只影响之后新发的消息 */}
+        <div className="flex flex-col gap-1">
+          <label htmlFor="preset-select" className="text-xs text-zinc-500">角色</label>
+          <select id="preset-select" value={preset} onChange={e => setPreset(e.target.value)}
+            className="rounded border px-2 py-1 text-sm">
+            {PRESETS.map(p => (
+              <option key={p.id} value={p.id}>{p.label}</option>
+            ))}
+          </select>
+        </div>
+
+        {/* 模型：决定「用哪家厂商答」 */}
+        <div className="flex flex-col gap-1">
+          <label htmlFor="model-select" className="text-xs text-zinc-500">模型</label>
+          <select id="model-select" value={selected} onChange={e => setSelected(e.target.value)}
+            className="rounded border px-2 py-1 text-sm">
+            {options.length === 0 && <option value={selected}>加载中…</option>}
+            {options.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+          </select>
+        </div>
+
       </aside>
 
       <section className="flex min-w-0 flex-1 flex-col gap-4">
@@ -442,7 +517,9 @@ export default function Home() {
         </header>
         <div ref={listRef} onScroll={handleScroll} className="flex-1 space-y-4 overflow-y-auto rounded border p-4">
           {messages.length === 0 && <p className="text-sm text-zinc-500">还没有消息，问点什么吧。</p>}
-          {messages.map(message => (
+               {/* 第二个参数 i 是数组下标，用来判断「是不是最后一条」 */}
+          {messages.map((message, i) => (
+
             <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
               <div className="mb-1 text-xs text-zinc-500">{message.role === 'user' ? '你' : '助手'}</div>
               {message.role === 'assistant' ? (
@@ -458,11 +535,40 @@ export default function Home() {
                   {textOf(message)}
                 </div>
               )}
-              {message.role === 'assistant' && message.metadata?.usage && (
-                <div className="mt-1 text-xs text-zinc-400">
-                  输入 {message.metadata?.usage?.inputTokens ?? '—'} · 输出 {message.metadata?.usage?.outputTokens ?? '—'} · 合计 {message.metadata?.usage?.totalTokens ?? '—'} tokens
+                            {/* 助手消息的底部操作栏：用量 · 复制全文 · 重新生成 · 角色标记 */}
+              {message.role === 'assistant' && (
+                <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
+                  {/* 用量：厂商没返回时整块不显示，比显示一排「—」干净 */}
+                  {message.metadata?.usage && (
+                    <span>
+                      输入 {message.metadata?.usage?.inputTokens ?? '—'} · 输出 {message.metadata?.usage?.outputTokens ?? '—'} · 合计 {message.metadata?.usage?.totalTokens ?? '—'} tokens
+                    </span>
+                  )}
+
+                  {/* 复制全文：拿 message.parts 里的文本，不读 DOM */}
+                  <button type="button" onClick={() => void copyMessage(message)}
+                    className="hover:text-zinc-600 dark:hover:text-zinc-200">
+                    {copiedId === message.id ? '已复制' : '复制全文'}
+                  </button>
+
+                  {/* 重新生成：只画在最后一条助手消息上。
+                      因为 regenerate() 只会重发「最后一轮」—— 如果每条都放这个按钮，
+                      用户点中间那条却重发了最后一条，会以为是 bug。
+                      它调用的 retry() 里已经把 preset 带上了，所以重试不会丢角色。 */}
+                  {i === messages.length - 1 && (
+                    <button type="button" onClick={retry} disabled={busy}
+                      className="hover:text-zinc-600 dark:hover:text-zinc-200 disabled:opacity-40">
+                      重新生成
+                    </button>
+                  )}
+
+                  {/* 这条回答是哪个角色生成的。老消息没有 preset 字段就不显示 */}
+                  {message.metadata?.preset && (
+                    <span className="opacity-60">· {presetLabel(message.metadata.preset)}</span>
+                  )}
                 </div>
               )}
+
             </div>
           ))}
                     {error && (
