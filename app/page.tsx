@@ -1,0 +1,434 @@
+'use client';
+
+/**
+ * ============================================================
+ * 文件：app/page.tsx —— 聊天页面（用户看到的整个界面）
+ * ============================================================
+ *
+ * 【这个文件是干什么的】
+ * 左侧是会话列表（新建 / 切换 / 删除），右侧是消息区和输入框。
+ * 它负责：选厂商、发消息、把模型一个字一个字蹦出来的过程显示出来、
+ * 停止生成、把对话存到浏览器里（刷新不丢）、显示 token 用量和首字延迟。
+ *
+ * 【'use client' 是什么意思】
+ * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
+ * localStorage、事件点击，这些都只能在浏览器里跑，所以第一行必须写
+ * 'use client'，把本文件标记成「客户端组件」。
+ * 注意：父级 app/layout.tsx 仍是服务端组件，两者并不冲突。
+ *
+ * 【数据是怎么流动的】
+ *   用户打字 → submit() → useChat 的 sendMessage()
+ *     → DefaultChatTransport 发 POST 到 /api/chat（带上选中的 model）
+ *     → 服务端边生成边用 SSE 把片段推回来
+ *     → useChat 自动更新 messages，界面随之重渲染
+ *     → 一轮结束（status 变 ready）后把消息写进 localStorage
+ *
+ * 【几个新手名词】
+ * - hook：useXxx 开头的函数，是 React 提供的「能力」，只能在组件里调用。
+ * - useState：一个「值变了就自动刷新界面」的变量，返回 [当前值, 修改函数]。
+ * - useRef：一个「改了不会刷新界面」的小盒子，适合记时间戳、记标记位。
+ * - useEffect：界面渲染完之后要做的「副作用」，比如发请求、读写本地存储。
+ *   末尾的 [...] 是依赖数组：只有里面的值变了，这个 effect 才重新执行。
+ * - localStorage：浏览器自带的小仓库，只能存字符串，刷新页面也不会丢。
+ *   JSON.stringify 把对象变成字符串，JSON.parse 把字符串变回对象。
+ * - 泛型 <ChatUIMessage>：给「消息」这个类型附加我们自定义的字段类型，
+ *   写错字段时编辑器会提醒。
+ *
+ * 【为什么好几个 setState 都包在 queueMicrotask 里】
+ * 本项目打开的 ESLint 规则禁止「在 useEffect 里同步调用 setState」
+ * （会造成多余的连续渲染）。把更新放进回调里就合规了。
+ * 这不是业务需求，是工具链要求，别随手删掉。
+ */
+
+// ── 依赖 ──────────────────────────────────────────────────
+// react：界面基础能力。SyntheticEvent 是表单提交事件的类型，
+//        用来替代已被标记为弃用的 FormEvent（用法一样，都是 e.preventDefault()）。
+import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react';
+// @ai-sdk/react：useChat 是 AI SDK 提供的「聊天状态管理器」。
+// 注意 7.x 里它不再管输入框，也不再提供 append()/handleSubmit，
+// 发消息要用 sendMessage({ text })，消息内容要读 message.parts。
+import { useChat } from '@ai-sdk/react';
+// ai：DefaultChatTransport 负责「把请求发到哪个接口」；UIMessage 是一条消息的类型。
+import { DefaultChatTransport, type UIMessage } from 'ai';
+
+// ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
+
+/** 下拉框里的一项：内部代号、显示名、这家有没有配好 key */
+type ModelOption = { id: string; label: string; configured: boolean };
+
+/** 左侧会话列表里的一项：唯一 id、标题、最后更新时间（毫秒时间戳） */
+type ChatSession = { id: string; title: string; updatedAt: number };
+
+/**
+ * 挂在「一条助手消息」上的额外信息（metadata）。
+ * 服务端在生成结束时把 token 用量塞进这里，随流一起传回来。
+ * 字段都是 number | undefined：有些厂商不返回用量，那就是 undefined。
+ */
+type ChatMetadata = {
+  usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
+};
+
+/** 把上面的 metadata 类型「贴」到标准消息类型上，这样写 message.metadata.usage 才有提示 */
+type ChatUIMessage = UIMessage<ChatMetadata>;
+
+// ── localStorage 的三个键 ─────────────────────────────────
+// 为什么要分三个：会话列表、当前选中哪个会话、每个会话的消息，各存各的，互不覆盖。
+const INDEX_KEY = 'stardust-chat:sessions';   // 存「所有会话的目录」（ChatSession[]）
+const ACTIVE_KEY = 'stardust-chat:active';    // 存「当前会话的 id」这个字符串
+/** 每个会话的消息单独一个键：stardust-chat:messages:<会话id> */
+const msgKey = (id: string) => `stardust-chat:messages:${id}`;
+/** 生成一个短随机 id：Math.random 转 36 进制后取一小段，够本地使用 */
+const newId = () => Math.random().toString(36).slice(2, 10);
+/** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
+const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
+/**
+ * errorText(error)：前端侧的最后一层翻译。
+ * 服务端已经给了中文，但有一种情况它管不到：
+ * 请求根本发不出去（dev server 没启动 / 断网），此时 error.message
+ * 是浏览器给的 "Failed to fetch"，得在这里换成人话。
+ */
+const errorText = (error: Error) =>
+  /failed to fetch|networkerror|load failed/i.test(error.message)
+    ? '连不上服务器：请确认 npm run dev 仍在运行、网络是否正常。'
+    : error.message;
+
+/**
+ * Home()：整个页面组件。Next.js 会把 app/page.tsx 的默认导出渲染成首页 "/"。
+ * 下面先声明一堆状态和副作用，最后 return 一段 JSX（长得像 HTML 的界面描述）。
+ */
+export default function Home() {
+  // ── 状态（值一变，界面就重新渲染）──────────────────────
+  const [input, setInput] = useState('');                    // 输入框里当前的文字
+  const [options, setOptions] = useState<ModelOption[]>([]); // 可用的厂商列表
+  const [selected, setSelected] = useState('deepseek');       // 下拉框当前选中的厂商
+  const [sessions, setSessions] = useState<ChatSession[]>([]); // 左侧会话列表
+  const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
+  const [ttft, setTtft] = useState<number | null>(null);     // 首字延迟（毫秒），null = 还没测到
+
+  // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
+  const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
+  const startedAtRef = useRef<number | null>(null); // 记下这一轮点「发送」的时刻，用来算首字延迟
+
+  /**
+   * 副作用 ①：页面一打开，去 /api/models 问「哪些厂商能用」。
+   * 依赖数组是 []，表示只在组件第一次挂载时跑一次。
+   * .then / .catch 里的 setState 在回调中，符合 lint 规则。
+   * 请求失败时给个兜底项，保证页面至少还能发消息，不至于白屏。
+   */
+  useEffect(() => {
+    fetch('/api/models')
+      .then(r => r.json())
+      .then((list: ModelOption[]) => {
+        const usable = list.filter(m => m.configured);   // 只留配好 key 的
+        setOptions(usable);
+        if (usable.length > 0) setSelected(usable[0].id); // 默认选中第一个
+      })
+      .catch(() => setOptions([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }]));
+  }, []);
+
+  /**
+   * transport：告诉 useChat「把消息发到哪个接口」。
+   * useMemo 让它只创建一次；如果每次渲染都 new 一个新的，
+   * 会打断正在进行的流式请求。
+   */
+  const transport = useMemo(
+    () => new DefaultChatTransport<ChatUIMessage>({ api: '/api/chat' }),
+    [],
+  );
+
+  /**
+   * useChat 是聊天的大脑，一次帮我们管好：
+   *   messages    当前会话的全部消息
+   *   setMessages 手动替换消息（切换/恢复会话时用）
+   *   sendMessage 发一条新消息
+   *   stop        中断生成
+   *   status      当前状态：submitted(已提交) / streaming(流式输出中) / ready(空闲) / error(出错)
+   *   error       最近一次错误
+   */
+    const { messages, setMessages, sendMessage, stop, regenerate, clearError, status, error } =
+    useChat<ChatUIMessage>({ transport });
+
+  /** 只要还在提交或输出中，就禁用发送、新建、切换、删除，避免消息写错会话 */
+  const busy = status === 'submitted' || status === 'streaming';
+
+  /**
+   * 副作用 ②：挂载时从 localStorage 恢复「会话列表 + 当前会话的消息」。
+   *
+   * 为什么整段包在 queueMicrotask 里：ESLint 禁止在 useEffect 同步体里 setState，
+   * 放进回调就合规了（见文件顶部说明）。
+   * 为什么用 restoredRef：这个 effect 可能被执行多次，只恢复一次，
+   * 否则用户刚发的新消息会被旧数据覆盖回去。
+   *
+   * 兼容处理：如果找到了早期版本用的单键 'stardust-chat:messages'，
+   * 就把它迁移成一个叫「历史会话」的会话，避免升级后旧对话凭空消失。
+   */
+  // ① 恢复
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    queueMicrotask(() => {
+      try {
+        const list = JSON.parse(localStorage.getItem(INDEX_KEY) ?? '[]') as ChatSession[];
+        if (list.length > 0) {
+          const id = localStorage.getItem(ACTIVE_KEY) ?? '';
+          const valid = list.find(s => s.id === id)?.id ?? list[0].id; // id 失效就退回第一个
+          setSessions(list);
+          setActiveId(valid);
+          const raw = localStorage.getItem(msgKey(valid));
+          if (raw) setMessages(JSON.parse(raw) as ChatUIMessage[]);
+          return;
+        }
+        const legacy = localStorage.getItem('stardust-chat:messages');
+        const first: ChatSession = {
+          id: newId(), title: legacy ? '历史会话' : '新会话', updatedAt: Date.now(),
+        };
+        if (legacy) {
+          localStorage.setItem(msgKey(first.id), legacy);
+          localStorage.removeItem('stardust-chat:messages');
+          setMessages(JSON.parse(legacy) as ChatUIMessage[]);
+        }
+        setSessions([first]);
+        setActiveId(first.id);
+      } catch {
+        // 存储里的 JSON 坏了、或浏览器禁用了 localStorage：当成全新会话，别让页面崩
+        const first: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+        setSessions([first]);
+        setActiveId(first.id);
+      }
+    });
+  }, [setMessages]);
+
+  /**
+   * 副作用 ③：把当前会话的消息写回 localStorage。
+   *
+   * 三个守卫条件：
+   *   !restoredRef.current → 还没恢复完，别写（否则空数组会把历史清空）
+   *   !activeId            → 还没选中会话
+   *   status !== 'ready'   → 只在「一轮生成结束」时写一次。
+   *                          流式过程中 messages 每个字都变，逐帧写会卡。
+   *
+   * messages 为空时改成 removeItem：这样「新建会话 / 删除会话」后
+   * 旧历史不会残留、刷新也不会又冒出来（这是早期版本的已知遗留，已修）。
+   *
+   * 注意：本 effect 里只有 localStorage 操作，没有任何 setState —— 这是刻意的，
+   * 为了不触发 set-state-in-effect 那条 lint 规则。
+   */
+  // ② 保存消息
+  useEffect(() => {
+    if (!restoredRef.current || !activeId || status !== 'ready') return;
+    try {
+      if (messages.length === 0) localStorage.removeItem(msgKey(activeId));
+      else localStorage.setItem(msgKey(activeId), JSON.stringify(messages));
+      localStorage.setItem(ACTIVE_KEY, activeId);
+    } catch { /* ignore */ }
+  }, [messages, status, activeId]);
+
+  /**
+   * 副作用 ④：会话列表本身也要持久化（标题、新建、删除都靠它）。
+   * 同样只写 localStorage、不 setState，理由同上。
+   */
+  // ③ 会话索引
+  useEffect(() => {
+    if (!restoredRef.current || sessions.length === 0) return;
+    try { localStorage.setItem(INDEX_KEY, JSON.stringify(sessions)); } catch { /* ignore */ }
+  }, [sessions]);
+
+  /**
+   * 副作用 ⑤：测「首字延迟」——从点发送到第一个字出现过了多久。
+   * status 变成 streaming，就说明服务端第一个片段已经到了。
+   * 用 performance.now()（高精度计时，单位毫秒）减去发送时刻。
+   * setTtft 放进 queueMicrotask 回调，同样是为了满足 lint 规则。
+   * ttft !== null 的判断保证一轮只测一次；下一轮 submit 会把它重置为 null。
+   */
+  // ④ 首字延迟：status 变 streaming 即首个 chunk 到达；setState 放进回调
+  useEffect(() => {
+    if (status !== 'streaming' || startedAtRef.current === null || ttft !== null) return;
+    const ms = Math.round(performance.now() - startedAtRef.current);
+    queueMicrotask(() => setTtft(ms));
+  }, [status, ttft]);
+
+  /**
+   * submit(e)：点「发送」或按回车时触发。
+   * e.preventDefault() 阻止表单默认的整页刷新（否则单页应用会重载）。
+   * 守卫：空内容、正在生成、还没选中会话，都直接返回。
+   * 然后记开始时间、重置上一轮的首字延迟、把消息交给 useChat，清空输入框。
+   * { body: { model: selected } } 会把选中的厂商代号一起 POST 给 /api/chat。
+   * 最后更新会话标题：只有还叫「新会话」时才用第一句话覆盖，之后不再改。
+   */
+  function submit(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const text = input.trim();
+    if (!text || busy || !activeId) return;
+    clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
+    startedAtRef.current = performance.now();
+    setTtft(null);
+    void sendMessage({ text }, { body: { model: selected } });
+    setInput('');
+    setSessions(prev => prev.map(s => s.id === activeId
+      ? { ...s, title: s.title === '新会话' ? titleOf(text) : s.title, updatedAt: Date.now() }
+      : s));
+  }
+    /**
+   * retry()：点「重试」时触发。
+   * regenerate() 会丢掉最后一条助手消息（如果失败时压根没生成出助手消息，
+   * 就保留最后一条用户消息），带当前选中的厂商重新请求一次。
+   * 必须传 { body: { model: selected } } —— 不传的话服务端收到的是
+   * undefined，会被 resolveModel 判成「未知厂商」。
+   */
+  function retry() {
+    if (busy) return;
+    clearError();
+    startedAtRef.current = performance.now();
+    setTtft(null);
+    void regenerate({ body: { model: selected } });
+  }
+
+
+  /**
+   * switchTo(id)：点左侧某个会话时切换过去。
+   * 先记新的 activeId，再从 localStorage 读出那个会话的消息并整批替换。
+   * busy 时禁止切换：否则正在流出的字可能写进另一个会话的键里。
+   * 读不到或数据坏了就当成空会话，保证不会崩。
+   */
+  function switchTo(id: string) {
+    if (id === activeId || busy) return;
+    setActiveId(id);
+    try {
+      const raw = localStorage.getItem(msgKey(id));
+      setMessages(raw ? (JSON.parse(raw) as ChatUIMessage[]) : []);
+      localStorage.setItem(ACTIVE_KEY, id);
+    } catch { setMessages([]); }
+  }
+
+  /**
+   * createSession()：新建一个空会话，插到列表最前面，并切换过去。
+   * 用 setMessages([]) 清空当前显示的消息；副作用 ③ 会顺带把旧键删掉，
+   * 所以刷新后不会「复活」旧对话。
+   */
+  function createSession() {
+    if (busy) return;
+    const fresh: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+    setSessions([fresh, ...sessions]);
+    setActiveId(fresh.id);
+    setMessages([]);
+    try { localStorage.setItem(ACTIVE_KEY, fresh.id); } catch { /* ignore */ }
+  }
+
+  /**
+   * removeSession(id)：删除一个会话。
+   * 先删掉它单独存的消息键，再从目录里移除。
+   * 如果删光了，就直接补一个全新的空会话（列表不能是空的）。
+   * 如果删的正是当前会话，就自动切到剩下的第一个。
+   */
+  function removeSession(id: string) {
+    if (busy) return;
+    try { localStorage.removeItem(msgKey(id)); } catch { /* ignore */ }
+    const next = sessions.filter(s => s.id !== id);
+    if (next.length === 0) {
+      const fresh: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+      setSessions([fresh]);
+      setActiveId(fresh.id);
+      setMessages([]);
+      try { localStorage.setItem(ACTIVE_KEY, fresh.id); } catch { /* ignore */ }
+      return;
+    }
+    setSessions(next);
+    if (id === activeId) switchTo(next[0].id);
+  }
+
+  /**
+   * ── 下面是界面（JSX），分左右两栏 ──────────────────────────
+   *
+   * <main>   最外层，横向排列（flex），占满整屏高度
+   * <aside>  左栏固定宽度 12rem：
+   *           「＋ 新建会话」按钮 → 会话列表（每项含切换按钮 + 删除 ×）→ 厂商下拉框
+   * <section> 右栏占剩余宽度：
+   *           标题栏（右侧显示首字延迟）→ 可滚动的消息区 → 输入表单
+   *
+   * className 里那些短词是 Tailwind CSS 的样式类，例如：
+   *   flex = 弹性布局、gap-4 = 间距、rounded = 圆角、
+   *   text-sm = 小字号、dark:bg-zinc-800 = 深色模式下的背景色、
+   *   disabled:opacity-40 = 禁用时变半透明、overflow-y-auto = 内容多了可滚动。
+   *
+   * 消息渲染的两个关键点：
+   *   - 文本要遍历 message.parts，只显示 type === 'text' 的片段（7.x 没有 message.content）
+   *   - 助手消息若带 metadata.usage，就在气泡下方显示输入/输出/合计 token；
+   *     厂商没返回时显示「—」，不会出现 undefined
+   * 生成中（busy）把「发送」按钮换成「停止」，点击 stop() 会连带取消服务端请求
+   * （因为 /api/chat 里传了 abortSignal: req.signal）。
+   */
+  return (
+    <main className="mx-auto flex h-screen max-w-5xl gap-4 p-6">
+      <aside className="flex w-48 shrink-0 flex-col gap-2">
+        <button type="button" onClick={createSession} disabled={busy}
+          className="rounded border px-3 py-2 text-sm disabled:opacity-40">＋ 新建会话</button>
+        <div className="flex-1 space-y-1 overflow-y-auto">
+          {sessions.map(s => (
+            <div key={s.id}
+              className={`flex items-center gap-1 rounded border px-2 py-1 text-sm ${s.id === activeId ? 'bg-zinc-200 dark:bg-zinc-700' : ''}`}>
+              <button type="button" onClick={() => switchTo(s.id)} disabled={busy}
+                className="flex-1 truncate text-left disabled:opacity-40" title={s.title}>{s.title}</button>
+              <button type="button" onClick={() => removeSession(s.id)} disabled={busy}
+                className="text-zinc-400 hover:text-red-600 disabled:opacity-40" aria-label="删除会话">×</button>
+            </div>
+          ))}
+        </div>
+        <select value={selected} onChange={e => setSelected(e.target.value)}
+          className="rounded border px-2 py-1 text-sm">
+          {options.length === 0 && <option value={selected}>加载中…</option>}
+          {options.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </select>
+      </aside>
+
+      <section className="flex min-w-0 flex-1 flex-col gap-4">
+        <header className="flex items-center justify-between">
+          <h1 className="text-xl font-semibold">StardustChat</h1>
+          {ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
+        </header>
+        <div className="flex-1 space-y-4 overflow-y-auto rounded border p-4">
+          {messages.length === 0 && <p className="text-sm text-zinc-500">还没有消息，问点什么吧。</p>}
+          {messages.map(message => (
+            <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
+              <div className="mb-1 text-xs text-zinc-500">{message.role === 'user' ? '你' : '助手'}</div>
+              <div className="inline-block max-w-[85%] whitespace-pre-wrap rounded bg-zinc-100 px-3 py-2 text-left text-sm dark:bg-zinc-800">
+                {message.parts.map((part, i) =>
+                  part.type === 'text' ? <span key={i}>{part.text}</span> : null,
+                )}
+              </div>
+              {message.role === 'assistant' && message.metadata?.usage && (
+                <div className="mt-1 text-xs text-zinc-400">
+                  输入 {message.metadata?.usage?.inputTokens ?? '—'} · 输出 {message.metadata?.usage?.outputTokens ?? '—'} · 合计 {message.metadata?.usage?.totalTokens ?? '—'} tokens
+                </div>
+              )}
+            </div>
+          ))}
+                    {error && (
+            <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+              <p className="whitespace-pre-wrap">{errorText(error)}</p>
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                <button type="button" onClick={retry} disabled={busy}
+                  className="rounded border border-red-400 px-2 py-1 text-xs disabled:opacity-40">重试</button>
+                {options.length > 1 && (
+                  <span className="text-xs opacity-70">
+                    或换一家模型：{options.filter(m => m.id !== selected).map(m => m.label).join(' / ')}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+        </div>
+        <form onSubmit={submit} className="flex gap-2">
+          <input value={input} onChange={e => setInput(e.target.value)} placeholder="输入消息…"
+            className="flex-1 rounded border px-3 py-2 text-sm" />
+          {busy ? (
+            <button type="button" onClick={() => stop()} className="rounded border px-4 py-2 text-sm">停止</button>
+          ) : (
+            <button type="submit" disabled={!input.trim()}
+              className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black">发送</button>
+          )}
+        </form>
+      </section>
+    </main>
+  );
+}
