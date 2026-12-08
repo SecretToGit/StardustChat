@@ -22,15 +22,25 @@
 import {
   convertToModelMessages,
   createUIMessageStreamResponse,
+  stepCountIs,
   streamText,
   toUIMessageStream,
+  tool,
   type UIMessage,
 } from 'ai';
+// zod：给工具参数写「形状校验」，模型必须按这个形状生成参数
+import { z } from 'zod';
+
 import { resolveModel } from '@/lib/models';
 // 从预设清单里取出「这个角色对应的系统指令」。
 // 这里 import 的是同一份纯数据，没有任何服务端专有逻辑，
 // 所以客户端 import 它也不会泄露 key（key 只由 lib/models.ts 在服务端读）。
 import { instructionsOf } from '@/lib/presets';
+// 第 2 步写的搜索函数。它只负责调 Tavily，不知道 AI SDK 的存在
+import { webSearch } from '@/lib/tools/web-search';
+// 网页正文抓取：模型先搜索找到网址，再调用它读取完整页面内容
+import { webFetch } from '@/lib/tools/web-fetch';
+
 
 export const maxDuration = 30;
 
@@ -146,14 +156,83 @@ export async function POST(req: Request) {
   timeout.addEventListener('abort', () => { timedOut = true; }, { once: true });
 
   // ⑤ 发起流式调用
-  const result = streamText({
+    const result = streamText({
     model: modelInstance,
-       // 原来是写死的一句话，现在按前端传来的 preset 去 PRESETS 里查。
-    // 传了不认识的 id（篡改请求、旧缓存）会自动退回默认角色，不会抛错。
     instructions: instructionsOf(preset),
     messages: await convertToModelMessages(context),
     abortSignal: AbortSignal.any([req.signal, timeout]),
+
+    // tools：给模型一张「可用工具清单」。
+    // 模型读到 description 后，会自己判断这次要不要调 webSearch。
+    tools: {
+      webSearch: tool({
+        // 这段描述就是模型的「使用说明书」，要写清楚什么时候该用它
+        description:
+          '读取一个或多个网页的正文。每段最多返回 6000 字符。先传 start=0；如果返回 truncated=true，可根据 nextStart 继续读取下一段。需要阅读长文档、确认细节或引用原文时使用。不要抓取用户没要求访问的私人网址。',
+
+        // inputSchema：模型调用工具时必须提供 query，maxResults 可选
+        inputSchema: z.object({
+          query: z.string().describe('要搜索的关键词，尽量简短、具体'),
+          maxResults: z.number().min(1).max(10).optional().describe('需要几条结果，默认 5 条'),
+        }),
+
+        // execute：模型决定调用后，真正执行的函数
+        execute: async ({ query, maxResults }) => {
+          try {
+            return await webSearch(query, maxResults);
+          } catch (error) {
+            // 工具失败不应该让整个聊天崩掉。
+            // 把错误作为「工具结果」还给模型，让它能告诉用户搜索失败，
+            // 或者换一个关键词再试。
+            return {
+              error: error instanceof Error ? error.message : '联网搜索失败，请稍后重试。',
+            };
+          }
+        },
+      }),
+      webFetch: tool({
+        description:
+          '读取一个或多个网页的完整正文。当你需要确认搜索摘要中的细节、阅读官方文档或引用原文时使用。通常先调用 webSearch 找到网址，再调用本工具。不要抓取用户没要求访问的私人网址。',
+
+        inputSchema: z.object({
+          urls: z
+            .array(z.string())
+            .min(1)
+            .max(5)
+            .describe('要读取的网页地址，最多 5 个，优先选择官方或高可信来源'),
+          start: z
+            .number()
+            .int()
+            .min(0)
+            .optional()
+            .describe('正文起始字符位置，默认 0。返回 truncated=true 时，用 nextStart 继续读取下一段'),
+        }),
+
+        execute: async ({ urls, start }) => {
+          try {
+            return await webFetch(urls, start);
+
+          } catch (error) {
+            // 和 webSearch 一样：工具失败不中断整个聊天，
+            // 把中文原因作为结果交给模型，让它换链接或如实说明。
+            return {
+              error: error instanceof Error ? error.message : '网页正文抓取失败，请稍后重试。',
+            };
+          }
+        },
+      }),
+    },
+
+    // stopWhen：允许「调工具 → 读取结果 → 继续回答」这个循环。
+    // stepCountIs(3) = 最多 3 步，足够搜索一次再总结，也能防止无限调用。
+    // 不写这个参数，AI SDK 默认在工具调用后就停下，不会生成最终回答。
+    // 搜索 → 抓正文 → 回答至少需要 3 步。
+    // 留到 5 步，是允许模型第一次抓取失败后换个链接再试一次。
+    // 这个上限必须有，否则模型可能反复调用工具，无限消耗额度。
+    stopWhen: stepCountIs(5),
+
   });
+
 
   // ⑥ 流式错误靠 onError 处理：它返回的字符串会成为前端 error.message。
   //    这一步之后 HTTP 状态码已经发出去了，改不了，只能把错误塞进流里。

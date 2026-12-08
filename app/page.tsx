@@ -53,6 +53,9 @@ import { DefaultChatTransport, type UIMessage } from 'ai';
 // 自己写的 Markdown 渲染组件：把模型返回的 Markdown 源码变成带样式的标题/列表/代码块。
 // 路径里的 @/ 指向项目根目录（tsconfig.json 的 paths 已配置）。
 import { Markdown } from '@/components/markdown';
+// 工具调用卡片：把流式返回的 webSearch 片段显示成「搜索中 / 完成 / 来源」
+import { ToolCards } from '@/components/tool-card';
+
 // 预设角色清单：PRESETS 是下拉框的选项，DEFAULT_PRESET_ID 是初始值。
 // route.ts 用的是同一份文件，保证前后端认的是同一批 id，不会写岔。
 import { PRESETS, DEFAULT_PRESET_ID } from '@/lib/presets';
@@ -525,9 +528,14 @@ export default function Home() {
               {message.role === 'assistant' ? (
                 /* 助手：走 Markdown 渲染 —— 标题、列表、表格、代码块都会变成真正的样式，
                    代码块右上角还会浮现「复制」按钮（在 components/markdown.tsx 里实现） */
-                <div className="inline-block max-w-[85%] rounded border border-zinc-200 px-3 py-2 text-left dark:border-zinc-700">
-                  <Markdown text={textOf(message)} />
+                               <div className="inline-block max-w-[85%] rounded border border-zinc-200 px-3 py-2 text-left dark:border-zinc-700">
+                  {/* 工具卡片放在回答上方：先看到搜索过程，再看到基于结果生成的回答 */}
+                  <ToolCards parts={message.parts} />
+
+                  {/* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */}
+                  {textOf(message) && <Markdown text={textOf(message)} />}
                 </div>
+
               ) : (
                 /* 用户：保持纯文本 + whitespace-pre-wrap。
                    不用 Markdown 是有意的 —— 用户输入里的 * 和 # 应该原样显示，不该被当语法解析 */
