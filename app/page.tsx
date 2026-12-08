@@ -50,6 +50,9 @@ import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from 'react
 import { useChat } from '@ai-sdk/react';
 // ai：DefaultChatTransport 负责「把请求发到哪个接口」；UIMessage 是一条消息的类型。
 import { DefaultChatTransport, type UIMessage } from 'ai';
+// 自己写的 Markdown 渲染组件：把模型返回的 Markdown 源码变成带样式的标题/列表/代码块。
+// 路径里的 @/ 指向项目根目录（tsconfig.json 的 paths 已配置）。
+import { Markdown } from '@/components/markdown';
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
 
@@ -81,6 +84,15 @@ const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
 const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
+
+/**
+ * textOf(message)：把一条消息里所有文本片段拼成一个字符串。
+ * AI SDK 7.x 的一条消息由多个 part 组成（文本、图片、工具调用……），
+ * 聊天场景下我们暂时只关心文本，所以过滤掉其他类型。
+ * 渲染 Markdown 时传整段文本比分段渲染更准确（代码块不会被切断）。
+ */
+const textOf = (message: ChatUIMessage) =>
+  message.parts.map(part => (part.type === 'text' ? part.text : '')).join('');
 /**
  * errorText(error)：前端侧的最后一层翻译。
  * 服务端已经给了中文，但有一种情况它管不到：
@@ -108,6 +120,8 @@ export default function Home() {
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
   const startedAtRef = useRef<number | null>(null); // 记下这一轮点「发送」的时刻，用来算首字延迟
+  const listRef = useRef<HTMLDivElement>(null);    // 消息滚动容器，自动滚到底部要用它
+  const stickRef = useRef(true);                   // 用户是否「贴着底部」看（往上翻历史时不要强行拉回去）
 
   /**
    * 副作用 ①：页面一打开，去 /api/models 问「哪些厂商能用」。
@@ -248,6 +262,33 @@ export default function Home() {
   }, [status, ttft]);
 
   /**
+   * 副作用 ⑥：消息一变就把滚动条移到底部。
+   *
+   * 为什么依赖 messages：流式输出时每来一个字 messages 都会变，
+   * 它天然就是「有新内容」的信号，不需要额外监听事件。
+   *
+   * 为什么先看 stickRef：如果用户正往上翻看历史，强行拉到底会让他读不下去。
+   * 只有他本来就在底部附近（120px 内）才自动跟随。
+   * 本 effect 只改 DOM 的 scrollTop，不 setState，符合 lint 规则。
+   */
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || !stickRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages]);
+
+  /**
+   * handleScroll()：用户手动滚动时，更新「是否贴着底部」这个标记。
+   * scrollHeight = 内容总高度，scrollTop = 已滚动的距离，clientHeight = 可视高度，
+   * 三者相减就是「距底部还有多少像素」。改的是 ref，不会触发重新渲染。
+   */
+  function handleScroll() {
+    const el = listRef.current;
+    if (!el) return;
+    stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }
+
+  /**
    * submit(e)：点「发送」或按回车时触发。
    * e.preventDefault() 阻止表单默认的整页刷新（否则单页应用会重载）。
    * 守卫：空内容、正在生成、还没选中会话，都直接返回。
@@ -289,9 +330,14 @@ export default function Home() {
    * 先记新的 activeId，再从 localStorage 读出那个会话的消息并整批替换。
    * busy 时禁止切换：否则正在流出的字可能写进另一个会话的键里。
    * 读不到或数据坏了就当成空会话，保证不会崩。
+   *
+   * clearError()：error 是 useChat 的全局状态，不会随会话切换自动清空。
+   * 不主动清的话，切到一个正常的会话里还会挂着上一个会话的错误提示，
+   * 看起来像「这个会话也坏了」。
    */
   function switchTo(id: string) {
     if (id === activeId || busy) return;
+    clearError();
     setActiveId(id);
     try {
       const raw = localStorage.getItem(msgKey(id));
@@ -304,11 +350,17 @@ export default function Home() {
    * createSession()：新建一个空会话，插到列表最前面，并切换过去。
    * 用 setMessages([]) 清空当前显示的消息；副作用 ③ 会顺带把旧键删掉，
    * 所以刷新后不会「复活」旧对话。
+   *
+   * setSessions(prev => [fresh, ...prev]) 用的是「函数式更新」：
+   * 它拿到的是 React 手上最新的列表，而不是本次渲染时闭包里的旧 sessions。
+   * 如果写成 [fresh, ...sessions]，极快连点两次「新建」时，
+   * 第二次会基于旧列表覆盖第一次的结果，凭空丢掉一个会话。
    */
   function createSession() {
     if (busy) return;
+    clearError();
     const fresh: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
-    setSessions([fresh, ...sessions]);
+    setSessions(prev => [fresh, ...prev]);
     setActiveId(fresh.id);
     setMessages([]);
     try { localStorage.setItem(ACTIVE_KEY, fresh.id); } catch { /* ignore */ }
@@ -319,9 +371,12 @@ export default function Home() {
    * 先删掉它单独存的消息键，再从目录里移除。
    * 如果删光了，就直接补一个全新的空会话（列表不能是空的）。
    * 如果删的正是当前会话，就自动切到剩下的第一个。
+   * 同样先 clearError()：删掉的如果是出过错的那个会话，
+   * 错误提示不该留在一个已经不存在的会话上。
    */
   function removeSession(id: string) {
     if (busy) return;
+    clearError();
     try { localStorage.removeItem(msgKey(id)); } catch { /* ignore */ }
     const next = sessions.filter(s => s.id !== id);
     if (next.length === 0) {
@@ -385,16 +440,24 @@ export default function Home() {
           <h1 className="text-xl font-semibold">StardustChat</h1>
           {ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
         </header>
-        <div className="flex-1 space-y-4 overflow-y-auto rounded border p-4">
+        <div ref={listRef} onScroll={handleScroll} className="flex-1 space-y-4 overflow-y-auto rounded border p-4">
           {messages.length === 0 && <p className="text-sm text-zinc-500">还没有消息，问点什么吧。</p>}
           {messages.map(message => (
             <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
               <div className="mb-1 text-xs text-zinc-500">{message.role === 'user' ? '你' : '助手'}</div>
-              <div className="inline-block max-w-[85%] whitespace-pre-wrap rounded bg-zinc-100 px-3 py-2 text-left text-sm dark:bg-zinc-800">
-                {message.parts.map((part, i) =>
-                  part.type === 'text' ? <span key={i}>{part.text}</span> : null,
-                )}
-              </div>
+              {message.role === 'assistant' ? (
+                /* 助手：走 Markdown 渲染 —— 标题、列表、表格、代码块都会变成真正的样式，
+                   代码块右上角还会浮现「复制」按钮（在 components/markdown.tsx 里实现） */
+                <div className="inline-block max-w-[85%] rounded border border-zinc-200 px-3 py-2 text-left dark:border-zinc-700">
+                  <Markdown text={textOf(message)} />
+                </div>
+              ) : (
+                /* 用户：保持纯文本 + whitespace-pre-wrap。
+                   不用 Markdown 是有意的 —— 用户输入里的 * 和 # 应该原样显示，不该被当语法解析 */
+                <div className="inline-block max-w-[85%] whitespace-pre-wrap rounded bg-zinc-100 px-3 py-2 text-left text-sm dark:bg-zinc-800">
+                  {textOf(message)}
+                </div>
+              )}
               {message.role === 'assistant' && message.metadata?.usage && (
                 <div className="mt-1 text-xs text-zinc-400">
                   输入 {message.metadata?.usage?.inputTokens ?? '—'} · 输出 {message.metadata?.usage?.outputTokens ?? '—'} · 合计 {message.metadata?.usage?.totalTokens ?? '—'} tokens

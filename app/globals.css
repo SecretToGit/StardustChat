@@ -17,6 +17,15 @@
 /* 加载 Tailwind 4。@theme inline 下面定义的变量也会在这里被它识别 */
 @import "tailwindcss";
 
+/**
+ * @plugin：加载 Tailwind 的官方插件。
+ * @tailwindcss/typography 提供的 prose 类，专门给「一整块富文本」排版用 ——
+ * 它会自动给 h1~h6、p、ul、ol、blockquote、table、pre、code 一套协调的间距和字号，
+ * 正好是 Markdown 渲染出来的那种结构。没有它，模型返回的标题和列表就没有层级。
+ * 深色模式下配合 dark:prose-invert 自动反色。
+ */
+@plugin "@tailwindcss/typography";
+
 /* :root 就是 <html> 元素。这里放「浅色模式」下全站复用的两个颜色 */
 :root {
   --background: #ffffff; /* 页面背景色 */
