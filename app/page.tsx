@@ -76,7 +76,7 @@ type ChatSession = { id: string; title: string; updatedAt: number };
  * 【为什么每个字段都带问号（可选）】
  *   ① 有些厂商不返回 token 用量，那就是 undefined；
  *   ② 更重要：这里在给以后的多模型功能预留位置。
- *      你现在浏览器里存着的旧会话，消息里压根没有 model/round/preset/toolStats，
+ *      你现在浏览器里存着的旧会话，消息里压根没有 model/round/preset/toolStats/citations，
  *      加了问号才不会一读历史就报错（缺了就是 undefined）。
  *
  * 【每个字段各自干什么】
@@ -87,6 +87,8 @@ type ChatSession = { id: string; title: string; updatedAt: number };
  *             留着它才能在界面上标出「这条是翻译模式答的」
  *   toolStats 这条回答背后的工具调用账单（调了几次、读了多少正文、有没有被预算挡下、
  *            是不是用「深度研究」模式生成的）
+ *   citations 这条回答引用了哪些本地知识块 —— 界面上的「引用资料」区块读它，
+ *            老消息没有这个字段就不显示，同样靠可选问号兼容
  */
 type ChatMetadata = {
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
@@ -102,6 +104,15 @@ type ChatMetadata = {
     budget?: number;
     research?: boolean;
   };
+  // v2 RAG：这条回答引用了哪些本地知识块。
+  // 带问号是必须的 —— 升级前存下的老消息没有这个字段，
+  // 不加问号一读历史会话就会报错。
+  citations?: {
+    id: string;        // 知识块编号，如 "c1"
+    title: string;     // 块标题，界面上显示它
+    score: number;     // 相关度 0~1，显示时保留两位小数
+    matched: string[]; // 命中了哪些词，用来解释「为什么引用它」
+  }[];
 };
 
 
@@ -580,6 +591,28 @@ export default function Home() {
 
                   {/* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */}
                   {textOf(message) && <Markdown text={textOf(message)} />}
+
+                  {/* 引用资料：只在真的检索命中时显示，放在回答下方、同一张卡片里。
+                      为什么不塞进底部操作栏：那一行已经放了用量 / 工具 / 按钮，
+                      引用属于「这条回答的依据」，跟着正文更合理。
+                      [1] [2] 用下标 +1，和后端 ragBlock 注入的编号严格对应；
+                      score.toFixed(2) 把 0.6666… 收成 0.67，纯显示层的事。 */}
+                  {message.metadata?.citations && message.metadata.citations.length > 0 && (
+                    <div className="mt-3 border-t border-zinc-200 pt-2 text-xs text-zinc-500 dark:border-zinc-700">
+                      <div className="mb-1">引用资料</div>
+                      <ul className="space-y-1">
+                        {message.metadata.citations.map((c, idx) => (
+                          <li key={c.id}>
+                            <span className="opacity-70">[{idx + 1}]</span> {c.title}
+                            <span className="opacity-60"> · 相关度 {c.score.toFixed(2)}</span>
+                            {c.matched.length > 0 && (
+                              <span className="opacity-60"> · 命中 {c.matched.join(' / ')}</span>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
 
               ) : (

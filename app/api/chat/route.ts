@@ -6,10 +6,10 @@
  * 【这个文件是干什么的】
  * 浏览器把「整段对话 + 选了哪家厂商 + 角色预设 + 运行模式」POST 到这里，本文件负责：
  *   ① 校验请求、裁剪过长历史
- *   ② 按需要加载角色指令和研究模式指令
+ *   ② 加载角色指令 / 研究模式指令，并检索本地知识库、把命中的资料拼进系统指令
  *   ③ 调用模型，拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
- *   ⑤ 生成结束时把 token 用量和工具调用统计一起告诉前端
+ *   ⑤ 生成结束时把 token 用量、工具统计和引用资料清单一起回传前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
  *
  * 【错误分两类，处理方式完全不同】
@@ -41,6 +41,10 @@ import { instructionsOf } from '@/lib/presets';
 import { webSearch } from '@/lib/tools/web-search';
 // 网页正文抓取：模型先搜索找到网址，再调用它读取完整页面内容
 import { webFetch } from '@/lib/tools/web-fetch';
+// v2 RAG：读取本地知识库 + 按关键词检索相关片段。
+// 两个模块都只用到 node:fs / 纯计算，属于服务端专用，客户端不能 import。
+import { loadChunks } from '@/lib/knowledge';
+import { retrieve } from '@/lib/retrieve';
 
 
 export const maxDuration = 60;
@@ -113,6 +117,21 @@ function truncate(messages: UIMessage[], budget = MAX_CONTEXT_CHARS) {
   }
   while (kept.length > 0 && kept[0].role !== 'user') kept.shift();
   return kept;
+}
+
+/**
+ * lastUserText(messages)：倒序找出最后一条用户消息，取出其中的纯文本。
+ * 为什么倒序：裁剪后的 context 末尾就是本轮问题，不拿几天前的旧问题去检索。
+ * 为什么遍历 parts：AI SDK 7 里消息没有 .content，文本藏在 parts 里，
+ * 写法和 page.tsx 的 textOf() 保持一致（只取 type === 'text' 的片段）。
+ */
+function lastUserText(messages: UIMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    return m.parts.map(part => (part.type === 'text' ? part.text : '')).join('').trim();
+  }
+  return '';
 }
 
 
@@ -226,9 +245,29 @@ export async function POST(req: Request) {
     return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
   }
   const dropped = messages.length - context.length;
+  // v2 RAG ③：拿本轮问题去本地知识库检索，把命中的资料拼进系统指令。
+  // 用 context 而不是原始 messages：context 已裁剪，末尾就是这一轮的问题。
+  // loadChunks() 每次请求读一次小文件，成本可忽略；retrieve() 是纯计算，
+  // 不联网、不花 token。hits 是本次请求的局部变量 —— 接口仍然无状态。
+  const query = lastUserText(context);
+  const hits = query ? retrieve(query, loadChunks()) : [];
+
+  // 没有命中就是空字符串：完全不加料，模型照常回答，
+  // 避免用「（暂无资料）」这类占位文字污染提示词。
+  // 每段带 [1] 编号和标题：模型可据此引用，第 4 步前端按同一编号展示来源。
+  const ragBlock = hits.length
+    ? [
+        '# 本地知识库参考资料（仅供回答本轮问题）',
+        '若资料与问题相关，优先依据资料回答；资料不足时如实说明，不要编造。',
+        ...hits.map((h, i) => `[${i + 1}] ${h.chunk.title}\n${h.chunk.text}`),
+      ].join('\n\n')
+    : '';
+
   const headers = {
     'X-Context-Kept': String(context.length),
     'X-Context-Dropped': String(dropped),
+    // 方便在 DevTools / 命令行里直接看到这次命中了几块资料
+    'X-Rag-Hits': String(hits.length),
   };
 
   // ③ 造模型对象。这一步在「开始流之前」，抛错不会进流，
@@ -248,11 +287,16 @@ export async function POST(req: Request) {
   // ⑤ 发起流式调用
     const result = streamText({
     model: modelInstance,
-    // 研究指令叠加在角色预设后面：
-    // preset 管「用什么风格回答」，research 管「必须怎样查证」
-    instructions: research
-      ? `${instructionsOf(preset)}\n\n${RESEARCH_INSTRUCTIONS}`
-      : instructionsOf(preset),
+    // 系统指令按顺序拼三段，用 filter(Boolean) 丢掉空段再 join：
+    //   ① 角色预设（一定有） ② 研究模式指令（仅 research） ③ 知识库资料（仅命中时）
+    // 写成数组拼接而不是嵌套三元，以后再加第四段不用重写整行。
+    // 后两段缺席时，结果和原来的 instructionsOf(preset) 完全一致 ——
+    // 所以这一步不会改变普通聊天、研究模式的既有行为。
+    instructions: [
+      instructionsOf(preset),
+      research ? RESEARCH_INSTRUCTIONS : '',
+      ragBlock,
+    ].filter(Boolean).join('\n\n'),
     messages: await convertToModelMessages(context),
     abortSignal: AbortSignal.any([req.signal, timeout]),
 
@@ -386,16 +430,17 @@ export async function POST(req: Request) {
       stream: result.stream,
       // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
       // 拼进流里发给前端，前端会把它存到 message.metadata 上。
-      // 现在一共带回四类字段：
+      // 现在一共带回五类字段：
       //   usage     token 用量（输入 / 输出 / 合计）
       //   model     这个请求用的是哪家厂商（存英文代号，如 deepseek）
       //   preset    用的是哪个角色（如 translate）
       //   toolStats 本次请求累计调了几次工具、读了多少正文、预算是否触顶
+      //   citations 本次检索命中的知识块清单，供界面展示「引用资料」
       //
       // 为什么 model / preset 现在就要存：以后做「多模型并排」和「圆桌讨论」时，
       // 需要靠这两个字段区分「这句话是谁、用什么身份说的」。
-      // 为什么 toolStats 能在这里读到最终值：finish 事件发生在整条流结束时，
-      // 此时所有 execute 都早已执行完，闭包里的 stats 已经是最终结果。
+      // 为什么 toolStats / citations 能在这里读到最终值：finish 事件发生在整条流结束时，
+      // 此时所有 execute 都早已执行完，闭包里的 stats 与 hits 都已是最终结果。
       // {...stats} 是展开成一份快照，避免之后对象再被改动影响已发出的数据。
       messageMetadata: ({ part }) =>
         part.type === 'finish'
@@ -412,6 +457,20 @@ export async function POST(req: Request) {
                 budget: toolCallBudget,
                 research,
               },
+              // v2 RAG ④：把本次检索命中的资料清单一起回传，供界面展示「引用资料」。
+              // 只带 4 个轻字段，不带正文 text —— 正文已经进过 instructions，
+              // 再传一遍纯属浪费 SSE 流量，而且界面也用不上。
+              // 数组顺序必须和 ragBlock 里注入的 [1] [2] 编号一致：
+              // 两边用的是同一个 hits，前端按下标 +1 显示就能对上号。
+              // 没命中时 hits 是空数组，这里就是 []，前端据此整块不显示。
+              // ⚠️ 必须和 usage / model / preset / toolStats 同级（最外层对象里），
+              //    塞进 toolStats 内部会变成 toolStats.citations，前端读不到。
+              citations: hits.map(h => ({
+                id: h.chunk.id,
+                title: h.chunk.title,
+                score: h.score,
+                matched: h.matched,
+              })),
             }
           : undefined,
 
