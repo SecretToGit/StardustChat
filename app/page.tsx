@@ -18,7 +18,7 @@
  *
  * 【数据是怎么流动的】
  *   用户打字 → submit() → useChat 的 sendMessage()
- *     → DefaultChatTransport 发 POST 到 /api/chat（带上选中的 model）
+ *     → DefaultChatTransport 发 POST 到 /api/chat（带上选中的 model / preset / mode）
  *     → 服务端边生成边用 SSE 把片段推回来
  *     → useChat 自动更新 messages，界面随之重渲染
  *     → 一轮结束（status 变 ready）后把消息写进 localStorage
@@ -76,20 +76,32 @@ type ChatSession = { id: string; title: string; updatedAt: number };
  * 【为什么每个字段都带问号（可选）】
  *   ① 有些厂商不返回 token 用量，那就是 undefined；
  *   ② 更重要：这里在给以后的多模型功能预留位置。
- *      你现在浏览器里存着的旧会话，消息里压根没有 model/round/preset，
+ *      你现在浏览器里存着的旧会话，消息里压根没有 model/round/preset/toolStats，
  *      加了问号才不会一读历史就报错（缺了就是 undefined）。
  *
- * 【三个新字段各自干什么】
- *   model  这条回答是哪个厂商生成的 —— 以后「多模型并排」靠它区分谁是谁
- *   round  第几轮发言 —— 以后「圆桌讨论」靠它把同一轮的话归到一起
- *   preset 生成这条回答时用的哪个角色 —— 切角色不回溯历史，
- *          留着它才能在界面上标出「这条是翻译模式答的」
+ * 【每个字段各自干什么】
+ *   usage     这条回答花了多少 token（输入 / 输出 / 合计）
+ *   model     这条回答是哪个厂商生成的 —— 以后「多模型并排」靠它区分谁是谁
+ *   round     第几轮发言 —— 以后「圆桌讨论」靠它把同一轮的话归到一起
+ *   preset    生成这条回答时用的哪个角色 —— 切角色不回溯历史，
+ *             留着它才能在界面上标出「这条是翻译模式答的」
+ *   toolStats 这条回答背后的工具调用账单（调了几次、读了多少正文、有没有被预算挡下、
+ *            是不是用「深度研究」模式生成的）
  */
 type ChatMetadata = {
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   model?: string;
   round?: number;
   preset?: string;
+  toolStats?: {
+    toolCalls?: number;
+    webSearch?: number;
+    webFetch?: number;
+    fetchedChars?: number;
+    blocked?: number;
+    budget?: number;
+    research?: boolean;
+  };
 };
 
 
@@ -112,6 +124,20 @@ const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
  * 写成一个纯函数放组件外面，因为它不需要任何状态，每次重新创建反而浪费。
  */
 const presetLabel = (id?: string) => PRESETS.find(p => p.id === id)?.label ?? '';
+/**
+ * toolSummary(stats)：把服务端的工具统计拼成一句短文字。
+ * 没有统计、或一次工具都没调时返回空字符串 —— 普通聊天不显示这一行。
+ * 写成纯函数放组件外，不需要任何状态，也不会参与重新渲染的计算。
+ */
+function toolSummary(stats?: ChatMetadata['toolStats']) {
+  if (!stats || !stats.toolCalls) return '';
+  const parts = [`工具 ${stats.toolCalls}/${stats.budget ?? '—'} 次`];
+  // 只有真的读过网页才显示字符数，纯搜索时这行更短
+  if (stats.webFetch) parts.push(`读取 ${stats.fetchedChars ?? 0} 字符`);
+  // 被预算挡下时明确写出来，避免用户以为「工具 6/6 次」是正常完成
+  if (stats.blocked) parts.push(`${stats.blocked} 次因预算未执行`);
+  return parts.join(' · ');
+}
 
 
 /**
@@ -143,6 +169,10 @@ export default function Home() {
   const [options, setOptions] = useState<ModelOption[]>([]); // 可用的厂商列表
   const [selected, setSelected] = useState('deepseek');       // 下拉框当前选中的厂商
   const [preset, setPreset] = useState(DEFAULT_PRESET_ID);     // 选中的角色（只影响之后新发的消息）
+  // 运行模式：'chat' = 普通聊天，'research' = 深度研究（后端会先查证再回答）。
+  // 用字符串字面量类型，写错值 TypeScript 会直接报错，比 boolean 更容易扩展第三种模式。
+  // 和 preset 一样是「只影响之后新发的消息」，不改历史，所以不需要存进 localStorage。
+  const [mode, setMode] = useState<'chat' | 'research'>('chat');
 
   const [sessions, setSessions] = useState<ChatSession[]>([]); // 左侧会话列表
   const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
@@ -325,7 +355,8 @@ export default function Home() {
    * e.preventDefault() 阻止表单默认的整页刷新（否则单页应用会重载）。
    * 守卫：空内容、正在生成、还没选中会话，都直接返回。
    * 然后记开始时间、重置上一轮的首字延迟、把消息交给 useChat，清空输入框。
-   * { body: { model: selected } } 会把选中的厂商代号一起 POST 给 /api/chat。
+   * body 里要带三个「当前选中的值」：model（厂商）、preset（角色）、mode（模式），
+   * 它们会原样进 POST /api/chat 的请求体；不传服务端就收不到。
    * 最后更新会话标题：只有还叫「新会话」时才用第一句话覆盖，之后不再改。
    */
   function submit(e: SyntheticEvent<HTMLFormElement>) {
@@ -335,21 +366,23 @@ export default function Home() {
     clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
     startedAtRef.current = performance.now();
     setTtft(null);
-      // body 里的字段会原样进 POST /api/chat 的请求体。
-    // preset 和 model 一样，必须在每次 sendMessage 时传 ——
-    // 它不属于 transport 的配置，不传服务端就收不到。
-    void sendMessage({ text }, { body: { model: selected, preset } });
+    // body 里的字段会原样进 POST /api/chat 的请求体。
+    // model / preset / mode 都必须在每次 sendMessage 时传 ——
+    // 它们不属于 transport 的固定配置，不传服务端就收不到。
+    // ⚠️ 不能把 mode 写进上面的 transport：它用 useMemo([]) 只创建一次，
+    // 闭包会锁死第一次渲染的 'chat'，之后切换下拉发出去的还是旧值。
+    void sendMessage({ text }, { body: { model: selected, preset, mode } });
 
     setInput('');
     setSessions(prev => prev.map(s => s.id === activeId
       ? { ...s, title: s.title === '新会话' ? titleOf(text) : s.title, updatedAt: Date.now() }
       : s));
   }
-    /**
+  /**
    * retry()：点「重试」时触发。
    * regenerate() 会丢掉最后一条助手消息（如果失败时压根没生成出助手消息，
-   * 就保留最后一条用户消息），带当前选中的厂商重新请求一次。
-   * 必须传 { body: { model: selected } } —— 不传的话服务端收到的是
+   * 就保留最后一条用户消息），带当前选中的厂商 / 角色 / 模式重新请求一次。
+   * 必须传 { body: { model, preset, mode } } —— 不传 model 的话服务端收到的是
    * undefined，会被 resolveModel 判成「未知厂商」。
    */
   function retry() {
@@ -357,13 +390,14 @@ export default function Home() {
     clearError();
     startedAtRef.current = performance.now();
     setTtft(null);
-        // ⚠️ 这里最容易漏：regenerate 是「重发上一轮」，
-    // 如果只传 model 不传 preset，用户选了「翻译」重试出来的却是通用助手。
-    // 两个调用点必须同时改，否则会出现「同样的消息，重试前后风格不一样」。
-    void regenerate({ body: { model: selected, preset } });
-
+    // ⚠️ 这里最容易漏：regenerate 是「重发上一轮」。
+    // 只传 model 不传 preset，用户选了「翻译」重试出来的却是通用助手；
+    // 只传 model 不传 mode，用户选了「深度研究」重试却退回普通聊天。
+    // sendMessage 和 regenerate 两个调用点必须同时改，
+    // 否则会出现「同样的消息，重试前后风格 / 查证流程不一样」。
+    void regenerate({ body: { model: selected, preset, mode } });
   }
-    /**
+  /**
    * copyMessage(message)：把一条助手消息的纯文本复制到剪贴板。
    *
    * 复制的是「Markdown 原文」而不是屏幕上的样子：
@@ -510,6 +544,18 @@ export default function Home() {
             {options.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
           </select>
         </div>
+        {/* 模式：决定「这一轮要不要先查证再回答」。
+            普通聊天 = 直接答；深度研究 = 后端叠加查证指令，并放宽超时与工具预算。
+            选中的值由 submit() / retry() 放进请求体的 mode 字段发给 /api/chat。 */}
+        <div className="flex flex-col gap-1">
+          <label htmlFor="mode-select" className="text-xs text-zinc-500">模式</label>
+          <select id="mode-select" value={mode}
+            onChange={e => setMode(e.target.value as 'chat' | 'research')}
+            className="rounded border px-2 py-1 text-sm">
+            <option value="chat">普通聊天</option>
+            <option value="research">深度研究</option>
+          </select>
+        </div>
 
       </aside>
 
@@ -543,14 +589,19 @@ export default function Home() {
                   {textOf(message)}
                 </div>
               )}
-                            {/* 助手消息的底部操作栏：用量 · 复制全文 · 重新生成 · 角色标记 */}
+              {/* 助手消息的底部操作栏：用量 · 工具统计 · 复制全文 · 重新生成 · 角色 · 研究模式标记 */}
               {message.role === 'assistant' && (
                 <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
                   {/* 用量：厂商没返回时整块不显示，比显示一排「—」干净 */}
                   {message.metadata?.usage && (
                     <span>
-                      输入 {message.metadata?.usage?.inputTokens ?? '—'} · 输出 {message.metadata?.usage?.outputTokens ?? '—'} · 合计 {message.metadata?.usage?.totalTokens ?? '—'} tokens
+                      累计 {message.metadata.usage.totalTokens ?? '—'} tokens（输入 {message.metadata.usage.inputTokens ?? '—'} / 输出 {message.metadata.usage.outputTokens ?? '—'}）
                     </span>
+                  )}
+
+                  {/* 工具调用统计：普通聊天（没调工具）时整块不显示 */}
+                  {toolSummary(message.metadata?.toolStats) && (
+                    <span>{toolSummary(message.metadata?.toolStats)}</span>
                   )}
 
                   {/* 复制全文：拿 message.parts 里的文本，不读 DOM */}
@@ -562,7 +613,7 @@ export default function Home() {
                   {/* 重新生成：只画在最后一条助手消息上。
                       因为 regenerate() 只会重发「最后一轮」—— 如果每条都放这个按钮，
                       用户点中间那条却重发了最后一条，会以为是 bug。
-                      它调用的 retry() 里已经把 preset 带上了，所以重试不会丢角色。 */}
+                      它调用的 retry() 里已经把 preset / mode 带上了，所以重试不会丢角色和模式。 */}
                   {i === messages.length - 1 && (
                     <button type="button" onClick={retry} disabled={busy}
                       className="hover:text-zinc-600 dark:hover:text-zinc-200 disabled:opacity-40">
@@ -573,6 +624,15 @@ export default function Home() {
                   {/* 这条回答是哪个角色生成的。老消息没有 preset 字段就不显示 */}
                   {message.metadata?.preset && (
                     <span className="opacity-60">· {presetLabel(message.metadata.preset)}</span>
+                  )}
+
+                  {/* 研究模式标记：服务端在 finish 时回写 toolStats.research，
+                      普通聊天是 false、老消息没有这个字段，两种情况都不显示。
+                      为什么还要单独标：工具统计只在「真的调过工具」时才出现，
+                      而深度研究也可能一轮就答完（没调工具），
+                      这时候光看统计行会以为它是普通回答，标一句更准确。 */}
+                  {message.metadata?.toolStats?.research && (
+                    <span className="opacity-60">· 研究模式</span>
                   )}
                 </div>
               )}

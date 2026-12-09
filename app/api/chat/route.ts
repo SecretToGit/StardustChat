@@ -9,7 +9,7 @@
  *   ② 按需要加载角色指令和研究模式指令
  *   ③ 调用模型，拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
- *   ⑤ 生成结束时把 token 用量一起告诉前端
+ *   ⑤ 生成结束时把 token 用量和工具调用统计一起告诉前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
  *
  * 【错误分两类，处理方式完全不同】
@@ -50,6 +50,19 @@ const TIMEOUT_MS = 25_000;
 
 /** 研究模式超时：多轮搜索和抓取更慢，预留 55 秒 */
 const RESEARCH_TIMEOUT_MS = 55_000;
+/**
+ * 一次请求最多允许「真正执行」多少次工具。
+ *
+ * 为什么需要它：stopWhen 里的 stepCountIs() 限制的是「步骤」（模型被调用了几轮），
+ * 而同一步里模型可以一次性并行发多个工具调用。
+ * 实测研究模式出现过 7 步 / 9 次工具调用 / 63770 tokens，
+ * 说明步骤上限挡不住成本，必须按「执行次数」再卡一道。
+ *
+ * 普通聊天给 6 次（通常 1~2 次搜索就够），研究模式给 12 次（要查证多个要点）。
+ * 这两个数是保守起点，后面结合实测再调整即可。
+ */
+const TOOL_CALL_BUDGET = 6;
+const RESEARCH_TOOL_CALL_BUDGET = 12;
 
 /**
  * 研究模式指令。
@@ -159,6 +172,51 @@ export async function POST(req: Request) {
 
   // explainError 放在 timeoutMs 计算之后，才能显示本次真正的超时秒数
   const explainError = (error: unknown) => explain(error, timedOut, timeoutMs);
+  // 本次请求的工具预算。研究模式要查证更多要点，所以放宽一些。
+  const toolCallBudget = research ? RESEARCH_TOOL_CALL_BUDGET : TOOL_CALL_BUDGET;
+
+  /**
+   * 本次请求的「累计统计」。
+   *
+   * ⚠️ 关键：它必须定义在 POST 函数「里面」，不能提到文件顶层。
+   * /api/chat 是无状态接口，每个请求都要有自己独立的一份统计；
+   * 放到模块顶层的话，两个用户同时提问会互相把对方的次数加进去。
+   * 这也是后面做多模型圆桌讨论时，能放心复用这个接口的前提。
+   *
+   *   toolCalls     已经真正执行的工具次数（被预算挡下的不计入）
+   *   webSearch     其中搜索了几次
+   *   webFetch      其中读取网页几次
+   *   fetchedChars  累计读进模型上下文多少字符正文（成本主要来源）
+   *   blocked       有多少次调用因为预算用尽被拒绝
+   *
+   * 为什么用对象而不是一堆 let 变量：字段集中，
+   * 最后回写 metadata 时一次展开带走，以后加统计项只改这一处。
+   */
+  const stats = {
+    toolCalls: 0,
+    webSearch: 0,
+    webFetch: 0,
+    fetchedChars: 0,
+    blocked: 0,
+  };
+
+  /**
+   * takeBudget(kind)：工具执行前的「取号」动作。
+   * 返回 true 表示还有额度，调用方才能真的去请求 Tavily；
+   * 返回 false 表示预算用尽，调用方要把一句提示当成工具结果还给模型。
+   *
+   * 为什么计数必须写在 await 之前：JS 单线程里同步的 ++ 不会被其他 await 打断，
+   * 即使模型并行发来多个工具调用，计数也不会算错。
+   */
+  function takeBudget(kind: 'webSearch' | 'webFetch') {
+    if (stats.toolCalls >= toolCallBudget) {
+      stats.blocked += 1;
+      return false;
+    }
+    stats.toolCalls += 1;
+    stats[kind] += 1;
+    return true;
+  }
 
 
   // ② 裁剪历史。context 为空说明历史全是 assistant（异常数据），
@@ -215,8 +273,23 @@ export async function POST(req: Request) {
 
         // execute：模型决定调用后，真正执行的函数
         execute: async ({ query, maxResults }) => {
+          // 先取号。预算用尽时不再请求 Tavily，把提示当成工具结果还给模型。
+          // 为什么返回 { error } 而不是 throw：本项目的约定是「工具失败不中断聊天」，
+          // 模型收到这段中文后会改用已有资料回答；如果 throw，错误会冒泡到
+          // 流的 onError，可能把整条回答打断。
+          // 文案明确要求「立即回答、不要再调工具」，避免模型反复空转重试。
+          if (!takeBudget('webSearch')) {
+            return {
+              error:
+                `本次工具调用预算已用尽（上限 ${toolCallBudget} 次）。请立即基于已收集的资料给出最终回答，不要再调用任何工具；资料不足的部分明确说明未查到。`,
+            };
+          }
+
           try {
-            return await webSearch(query, maxResults);
+            const results = await webSearch(query, maxResults);
+            // 搜索摘要也会进模型上下文，把它累计进去，前端才能展示成本来源
+            stats.fetchedChars += results.reduce((sum, item) => sum + item.content.length, 0);
+            return results;
           } catch (error) {
             // 工具失败不应该让整个聊天崩掉。
             // 把错误作为「工具结果」还给模型，让它能告诉用户搜索失败，
@@ -226,6 +299,7 @@ export async function POST(req: Request) {
             };
           }
         },
+
       }),
       webFetch: tool({
         // 这个描述必须强调「按段读取」：模型不能假设一次会拿到完整长文。
@@ -247,9 +321,19 @@ export async function POST(req: Request) {
         }),
 
         execute: async ({ urls, start }) => {
-          try {
-            return await webFetch(urls, start);
+          // 和 webSearch 共用同一个预算与计数器：两个工具加起来不能超过上限
+          if (!takeBudget('webFetch')) {
+            return {
+              error:
+                `本次工具调用预算已用尽（上限 ${toolCallBudget} 次）。请立即基于已收集的资料给出最终回答，不要再调用任何工具；资料不足的部分明确说明未查到。`,
+            };
+          }
 
+          try {
+            const pages = await webFetch(urls, start);
+            // 每段最多 6000 字符，多次续读会累加；这里是成本的主要来源
+            stats.fetchedChars += pages.reduce((sum, page) => sum + page.content.length, 0);
+            return pages;
           } catch (error) {
             // 和 webSearch 一样：工具失败不中断整个聊天，
             // 把中文原因作为结果交给模型，让它换链接或如实说明。
@@ -258,8 +342,30 @@ export async function POST(req: Request) {
             };
           }
         },
+
       }),
     },
+    /**
+     * prepareStep：每一步（一次模型调用）开始前，AI SDK 都会先问这里
+     * 「本步要不要改设置」。返回 {} 表示完全沿用外层配置。
+     *
+     * 为什么需要它：实测里模型一次发来 8 个工具调用，预算只放行 6 个，
+     * 剩下 2 个虽被 execute 挡下、没花 Tavily 额度，但模型仍「生成」了
+     * 这 2 次调用，白耗输出 token。
+     * 预算用尽后把本步可用工具清空，模型就再也发不出工具调用，
+     * 只能基于已有资料直接写回答。
+     *
+     * 为什么用 activeTools: [] 而不是 toolChoice: 'none'：
+     * activeTools 决定「本步把哪些工具定义发给模型」，给空数组等于
+     * 模型压根看不到工具，比「允许看但禁止调」更彻底，
+     * 也不依赖具体厂商是否支持 tool_choice: none。
+     * 类型上 ActiveTools 是 ReadonlyArray<工具名>，空数组合法。
+     *
+     * ⚠️ 它只在「新步骤开始前」生效，拦不住同一步里已经发出的调用，
+     * 所以第 1 步 execute 里的取号检查必须保留，两道防线缺一不可。
+     */
+    prepareStep: () =>
+      stats.toolCalls >= toolCallBudget ? { activeTools: [] } : {},
 
     // stopWhen：允许「调工具 → 读取结果 → 继续回答」这个循环。
     // 不写这个参数，AI SDK 默认在工具调用后就停下，不会生成最终回答。
@@ -278,13 +384,19 @@ export async function POST(req: Request) {
   return createUIMessageStreamResponse({
     stream: toUIMessageStream({
       stream: result.stream,
-           // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
+      // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
       // 拼进流里发给前端，前端会把它存到 message.metadata 上。
-      // 除 usage 外，现在多带两个字段：
-      //   model  这个请求用的是哪家厂商（存英文代号，如 deepseek）
-      //   preset 用的是哪个角色（如 translate）
-      // 为什么现在就要存：以后做「多模型并排」和「圆桌讨论」时，
+      // 现在一共带回四类字段：
+      //   usage     token 用量（输入 / 输出 / 合计）
+      //   model     这个请求用的是哪家厂商（存英文代号，如 deepseek）
+      //   preset    用的是哪个角色（如 translate）
+      //   toolStats 本次请求累计调了几次工具、读了多少正文、预算是否触顶
+      //
+      // 为什么 model / preset 现在就要存：以后做「多模型并排」和「圆桌讨论」时，
       // 需要靠这两个字段区分「这句话是谁、用什么身份说的」。
+      // 为什么 toolStats 能在这里读到最终值：finish 事件发生在整条流结束时，
+      // 此时所有 execute 都早已执行完，闭包里的 stats 已经是最终结果。
+      // {...stats} 是展开成一份快照，避免之后对象再被改动影响已发出的数据。
       messageMetadata: ({ part }) =>
         part.type === 'finish'
           ? {
@@ -295,6 +407,11 @@ export async function POST(req: Request) {
               },
               model,
               preset,
+              toolStats: {
+                ...stats,
+                budget: toolCallBudget,
+                research,
+              },
             }
           : undefined,
 
