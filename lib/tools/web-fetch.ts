@@ -8,7 +8,18 @@
  * web-fetch ：给一个具体网址，读取这个网页的正文。
  *
  * 模型典型用法：
- *   先搜索 Next.js 16 → 找到官方发布页 → 再抓取官方页面正文 → 总结。
+ *   先搜索 Next.js 16 → 找到官方发布页 → 从 start=0 读取正文
+ *   → 若 truncated=true 就按 nextStart 续读 → 综合各段内容总结。
+ *
+ * 【为什么要分段】
+ * 单个网页可能有几万字，一次性塞进模型上下文既费 token 又容易被截断。
+ * 所以每次只返回 6000 字符，并把下一段起点告诉模型。
+ *
+ * 【为什么有进程内短期缓存】
+ * 续读时不应重复向 Tavily 请求同一个网址。
+ * 本文件缓存网页全文 10 分钟，之后各段都从同一份全文切分，
+ * 既省额度，也避免续读过程中网页更新造成前后内容对不上。
+ * 注意：缓存只在当前服务进程内有效，重启后会清空。
  *
  * 【为什么不能加 'use client'】
  * 这里要读取 TAVILY_API_KEY。客户端组件会被打进浏览器，密钥就可能泄露。
@@ -65,6 +76,55 @@ const MAX_CONTENT_CHARS = 6_000;
 
 /** 一次最多抓几个网页。模型一次要太多会慢，也浪费额度 */
 const MAX_URLS = 5;
+/** 缓存有效期：10 分钟。太久容易读到过期网页，太短则省不了多少请求 */
+const CACHE_TTL_MS = 10 * 60 * 1000;
+
+/** 最多缓存 20 个网页，防止服务运行久了内存无限增长 */
+const MAX_CACHE_ENTRIES = 20;
+
+/** 超过 50000 字符的超大页面不缓存，避免少数页面占满内存 */
+const MAX_CACHE_CONTENT_CHARS = 50_000;
+
+/** 缓存条目：完整正文 + 写入时间。正文必须是全文，不能只缓存第一段 */
+type CacheEntry = {
+  content: string;
+  cachedAt: number;
+};
+
+/**
+ * 进程内缓存。
+ * Map 的 key 是规范化后的 URL，value 是正文和缓存时间。
+ * 注意：服务重启后缓存会清空，这是正常现象。
+ */
+const pageCache = new Map<string, CacheEntry>();
+
+/** 读取未过期的缓存；过期就删除并返回 null */
+function readCache(url: string): string | null {
+  const entry = pageCache.get(url);
+  if (!entry) return null;
+
+  if (Date.now() - entry.cachedAt >= CACHE_TTL_MS) {
+    pageCache.delete(url);
+    return null;
+  }
+
+  return entry.content;
+}
+
+/** 写入缓存；超长页面和超过容量时按需跳过或淘汰最早写入的条目 */
+function writeCache(url: string, content: string) {
+  if (content.length > MAX_CACHE_CONTENT_CHARS) return;
+
+  // 如果缓存已满，先淘汰最早写入的一条。
+  // Map 按插入顺序迭代，所以第一个 key 就是最早写入的。
+  if (!pageCache.has(url) && pageCache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = pageCache.keys().next().value;
+    if (oldestKey !== undefined) pageCache.delete(oldestKey);
+  }
+
+  pageCache.set(url, { content, cachedAt: Date.now() });
+}
+
 
 /**
  * 校验 URL 是否适合交给抓取工具。
@@ -119,43 +179,16 @@ function assertSafeUrl(value: string) {
 }
 
 /**
- * webFetch(urls)：抓取一个或多个网页的正文。
- *
- * @param urls 模型给出的网址数组；也兼容只传一个字符串
- * @param start 正文起始字符位置，默认 0；用于分段读取长网页
- * @returns   每个网址的本段正文、全文长度、下一段起始位置
-
- * 失败策略：
- *   - 全部失败：抛出中文错误，让工具结果可以回传给模型
- *   - 部分失败：保留成功结果，不让一个坏链接拖垮整批抓取
+ * 调用 Tavily 提取正文。
+ * 这个函数只负责「发请求」，不碰缓存，也不负责切段，
+ * 这样缓存命不命中都不会影响分页计算。
  */
-export async function webFetch(
+async function requestContents(
   urls: string[],
-  start = 0,
-): Promise<WebFetchResult[]> {
-  // start 只允许非负整数；小数和 NaN 都拒绝，避免切出位置不明的内容
-  if (!Number.isInteger(start) || start < 0) {
-    throw new Error('正文起始位置必须是非负整数。');
-  }
-  // ① 兼容单个 URL：外部调用者可能传字符串而不是数组
-  const input = Array.isArray(urls) ? urls : [urls];
-
-  if (input.length === 0) throw new Error('至少需要一个网页地址。');
-  if (input.length > MAX_URLS) {
-    throw new Error(`一次最多抓取 ${MAX_URLS} 个网页。`);
-  }
-
-  // ② 去重并规范化 URL，避免模型重复抓同一个页面浪费额度
-  const cleaned = [...new Set(input.map(url => assertSafeUrl(url.trim())))];
-
-  // ③ 读取密钥。只读、不打印、不返回给前端
-  const apiKey = process.env.TAVILY_API_KEY;
-  if (!apiKey) {
-    throw new Error('Tavily 未配置 API key，请在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
-  }
-
-  // ④ 请求 Tavily 正文提取接口
+  apiKey: string,
+): Promise<ExtractResult[]> {
   let response: Response;
+
   try {
     response = await fetch(EXTRACT_URL, {
       method: 'POST',
@@ -164,7 +197,7 @@ export async function webFetch(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        urls: cleaned,
+        urls,
         extract_depth: 'basic',
         include_images: false,
       }),
@@ -180,26 +213,94 @@ export async function webFetch(
     throw new Error('网页正文抓取失败，请检查网络后重试。');
   }
 
-  // ⑤ HTTP 错误：key 无效、额度用完等
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 200);
     throw new Error(`网页正文抓取失败（HTTP ${response.status}）：${detail}`);
   }
 
-  // ⑥ 解析返回，并裁剪正文长度
   const data = (await response.json()) as ExtractResponse;
-  const pages = (data.results ?? []).map(item => {
-    const fullContent = item.raw_content ?? '';
-    const content = fullContent.slice(start, start + MAX_CONTENT_CHARS);
+  const results = data.results ?? [];
 
-    // 本段末尾是否还没到全文末尾。
-    // nextStart 直接告诉模型下一次该传什么，不让它自己猜页码。
+  if (results.length === 0) {
+    const reason = data.failed_results?.[0]?.error ?? '没有抓到可读正文';
+    throw new Error(`网页抓取失败：${reason}`);
+  }
+
+  return results;
+}
+
+/**
+ * webFetch(urls, start)：抓取网页正文，并按字符位置分段返回。
+ *
+ * @param urls   模型给出的网址数组；也兼容只传一个字符串
+ * @param start  本段起点，默认 0；必须是非负整数
+ * @returns      每个网址的本段正文、全文长度、下一段起点
+ *
+ * 缓存策略：
+ *   ① 命中缓存的网址直接使用全文，不再请求 Tavily
+ *   ② 未命中的网址合并成一次批量请求
+ *   ③ 只缓存完整正文，后续分段都从同一份全文切，避免前后对不上
+ *   ④ 请求失败不写缓存，下次仍可重试
+ */
+export async function webFetch(
+  urls: string[],
+  start = 0,
+): Promise<WebFetchResult[]> {
+  if (!Number.isInteger(start) || start < 0) {
+    throw new Error('正文起始位置必须是非负整数。');
+  }
+
+  // ① 兼容单个 URL，并校验数量
+  const input = Array.isArray(urls) ? urls : [urls];
+  if (input.length === 0) throw new Error('至少需要一个网页地址。');
+  if (input.length > MAX_URLS) {
+    throw new Error(`一次最多抓取 ${MAX_URLS} 个网页。`);
+  }
+
+  // ② 去重、规范化 URL；重复网址只处理一次
+  const cleaned = [...new Set(input.map(url => assertSafeUrl(url.trim())))];
+
+  // ③ 先查缓存。fullContents 用 Map 保存，保证最后能按用户给的网址顺序返回
+  const fullContents = new Map<string, string>();
+  const missing: string[] = [];
+
+  for (const url of cleaned) {
+    const cached = readCache(url);
+    if (cached !== null) fullContents.set(url, cached);
+    else missing.push(url);
+  }
+
+  // ④ 只请求未命中的网址。全部命中时完全跳过 Tavily
+  if (missing.length > 0) {
+    const apiKey = process.env.TAVILY_API_KEY;
+    if (!apiKey) {
+      throw new Error('Tavily 未配置 API key，请在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
+    }
+
+    const fetched = await requestContents(missing, apiKey);
+
+    for (const item of fetched) {
+      const content = item.raw_content ?? '';
+      fullContents.set(item.url, content);
+      writeCache(item.url, content);
+    }
+  }
+
+  // ⑤ 按原始网址顺序切段。Tavily 返回顺序不保证与请求顺序一致
+  const pages = cleaned.map(url => {
+    const fullContent = fullContents.get(url);
+    if (fullContent === undefined) {
+      // 批量请求中某个网址失败：保留其他成功结果，不给它编造正文
+      return null;
+    }
+
+    const content = fullContent.slice(start, start + MAX_CONTENT_CHARS);
     const nextStart = start + content.length < fullContent.length
       ? start + content.length
       : null;
 
     return {
-      url: item.url,
+      url,
       start,
       content,
       totalChars: fullContent.length,
@@ -208,12 +309,13 @@ export async function webFetch(
     };
   });
 
+  const successfulPages = pages.filter(
+    (page): page is NonNullable<typeof page> => page !== null,
+  );
 
-  if (pages.length === 0) {
-    // 把 Tavily 给的失败原因带回去，模型可以换个网址再试
-    const reason = data.failed_results?.[0]?.error ?? '没有抓到可读正文';
-    throw new Error(`网页抓取失败：${reason}`);
+  if (successfulPages.length === 0) {
+    throw new Error('网页抓取失败：没有获取到可读正文。');
   }
 
-  return pages;
+  return successfulPages;
 }

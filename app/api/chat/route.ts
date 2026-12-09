@@ -4,12 +4,13 @@
  * ============================================================
  *
  * 【这个文件是干什么的】
- * 浏览器把「整段对话 + 选了哪家厂商」POST 到这里，本文件负责：
+ * 浏览器把「整段对话 + 选了哪家厂商 + 角色预设 + 运行模式」POST 到这里，本文件负责：
  *   ① 校验请求、裁剪过长历史
- *   ② 调用模型，拿到流式结果
- *   ③ 把结果转成 SSE 流，边生成边发给浏览器
- *   ④ 生成结束时把 token 用量一起告诉前端
- *   ⑤ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
+ *   ② 按需要加载角色指令和研究模式指令
+ *   ③ 调用模型，拿到流式结果
+ *   ④ 把结果转成 SSE 流，边生成边发给浏览器
+ *   ⑤ 生成结束时把 token 用量一起告诉前端
+ *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
  *
  * 【错误分两类，处理方式完全不同】
  * - 发生在「开始流之前」的错误（请求体坏了、key 没配、厂商名不认识）：
@@ -42,10 +43,31 @@ import { webSearch } from '@/lib/tools/web-search';
 import { webFetch } from '@/lib/tools/web-fetch';
 
 
-export const maxDuration = 30;
+export const maxDuration = 60;
 
-/** 超时时间：比 maxDuration(30s) 早 5 秒，留出把错误消息发回前端的时间 */
+/** 普通聊天超时：给用户快速反馈，不让异常请求一直挂着 */
 const TIMEOUT_MS = 25_000;
+
+/** 研究模式超时：多轮搜索和抓取更慢，预留 55 秒 */
+const RESEARCH_TIMEOUT_MS = 55_000;
+
+/**
+ * 研究模式指令。
+ * 它不是另一个角色预设，而是「怎样完成研究任务」的过程要求。
+ * preset 仍然决定回答风格，例如翻译或写作；两者可以叠加。
+ */
+const RESEARCH_INSTRUCTIONS = `
+你正在执行受控的多轮联网研究。请按以下要求完成：
+1. 先拆解问题，确定需要验证的 3 到 5 个要点，不要急于给结论。
+2. 使用 webSearch 从不同角度搜索，优先官方文档、原始论文和一手来源。
+3. 使用 webFetch 阅读最相关的页面。正文被截断时，根据 nextStart 继续读取必要部分，不要重复读取同一段。
+4. 对关键事实尽量交叉验证；来源互相矛盾时，明确说明分歧，不要强行编造一致结论。
+5. 最终回答按「结论、关键依据、来源、不确定性」组织。
+6. 引用使用 [1][2] 编号，并在末尾列出编号对应的完整网址。
+7. 没有查到的内容必须说明未查到，禁止把猜测写成事实。
+8. 工具轮数有限，优先完成最重要的问题，不要反复搜索相同关键词。
+`.trim();
+
 
 const MAX_CONTEXT_CHARS = 12_000;
 
@@ -82,15 +104,18 @@ function truncate(messages: UIMessage[], budget = MAX_CONTEXT_CHARS) {
 
 
 /**
- * explain(error, timedOut)：把各种错误翻译成用户能看懂的一句话。
+ * explain(error, timedOut, timeoutMs)：把各种错误翻译成用户能看懂的一句话。
  *
  * 为什么必须翻译：厂商返回的原始错误是英文（401 Unauthorized、
  * 429 rate limit exceeded...），直接显示给用户等于没说。
  * 参数 timedOut 用来区分「超时」和「用户自己点了停止」——两者底层
  * 都是 AbortError，分不清的话，用户主动停止也会弹一条错误。
+ * timeoutMs 是本次请求真正使用的超时时间：普通聊天 25 秒、研究模式 55 秒。
+ * 把它传进来，错误文案才不会把两种模式都写成同一个秒数。
  */
-function explain(error: unknown, timedOut: boolean) {
-  if (timedOut) return `请求超时（${TIMEOUT_MS / 1000} 秒内没有返回完整回答），请重试，或在左侧换一家模型。`;
+function explain(error: unknown, timedOut: boolean, timeoutMs = TIMEOUT_MS) {
+  if (timedOut) return `请求超时（${timeoutMs / 1000} 秒内没有返回完整回答），请重试，或在左侧换一家模型。`;
+
   if (error instanceof Error) {
     const msg = error.message || '';
     if (error.name === 'AbortError') return '生成已中断。';
@@ -113,10 +138,9 @@ export async function POST(req: Request) {
   // timedOut 会被闭包读取：流式过程中超时信号一触发就置 true，
   // 之后 explain() 才能知道「这次 AbortError 是超时，不是用户点停止」。
   let timedOut = false;
-  const explainError = (error: unknown) => explain(error, timedOut);
 
-    // preset 是可选的：老版本页面不传它，就落回默认角色，不会报错
-  let payload: { messages?: UIMessage[]; model?: string; preset?: string };
+  // mode 可选：不传就是普通聊天；只有明确传 research 才开启研究模式
+  let payload: { messages?: UIMessage[]; model?: string; preset?: string; mode?: string };
 
   try {
     payload = await req.json();
@@ -127,6 +151,14 @@ export async function POST(req: Request) {
   const model = payload.model ?? '';
     // 没传就存空字符串，交给 instructionsOf 兜底成「通用助手」
   const preset = payload.preset ?? '';
+  // 使用严格比较，避免任意字符串误开启研究模式
+  const research = payload.mode === 'research';
+
+  // 研究模式给 55 秒，普通聊天仍保持 25 秒
+  const timeoutMs = research ? RESEARCH_TIMEOUT_MS : TIMEOUT_MS;
+
+  // explainError 放在 timeoutMs 计算之后，才能显示本次真正的超时秒数
+  const explainError = (error: unknown) => explain(error, timedOut, timeoutMs);
 
 
   // ② 裁剪历史。context 为空说明历史全是 assistant（异常数据），
@@ -152,23 +184,28 @@ export async function POST(req: Request) {
 
   // ④ 超时信号。AbortSignal.any = 两个信号任意一个触发就中止：
   //    浏览器断开（req.signal）或超时（timeout）都能取消模型请求。
-  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(timeoutMs);
   timeout.addEventListener('abort', () => { timedOut = true; }, { once: true });
 
   // ⑤ 发起流式调用
     const result = streamText({
     model: modelInstance,
-    instructions: instructionsOf(preset),
+    // 研究指令叠加在角色预设后面：
+    // preset 管「用什么风格回答」，research 管「必须怎样查证」
+    instructions: research
+      ? `${instructionsOf(preset)}\n\n${RESEARCH_INSTRUCTIONS}`
+      : instructionsOf(preset),
     messages: await convertToModelMessages(context),
     abortSignal: AbortSignal.any([req.signal, timeout]),
 
     // tools：给模型一张「可用工具清单」。
-    // 模型读到 description 后，会自己判断这次要不要调 webSearch。
+    // 模型读到每个工具的 description 后，会自己判断这次该调用哪个。
     tools: {
       webSearch: tool({
-        // 这段描述就是模型的「使用说明书」，要写清楚什么时候该用它
+        // 这段描述是模型的「使用说明书」：告诉它何时该搜索，
+        // 而不是读取网页。工具名和描述必须对应，否则模型可能用错工具。
         description:
-          '读取一个或多个网页的正文。每段最多返回 6000 字符。先传 start=0；如果返回 truncated=true，可根据 nextStart 继续读取下一段。需要阅读长文档、确认细节或引用原文时使用。不要抓取用户没要求访问的私人网址。',
+          '联网搜索最新信息。当用户询问新闻、最新版本、实时价格、近期事件，或任何需要当前互联网信息的问题时使用。返回多条结果的标题、网址和摘要，供模型筛选后续要阅读的页面。不要用于纯翻译、纯写作或常识问题。',
 
         // inputSchema：模型调用工具时必须提供 query，maxResults 可选
         inputSchema: z.object({
@@ -191,8 +228,9 @@ export async function POST(req: Request) {
         },
       }),
       webFetch: tool({
+        // 这个描述必须强调「按段读取」：模型不能假设一次会拿到完整长文。
         description:
-          '读取一个或多个网页的完整正文。当你需要确认搜索摘要中的细节、阅读官方文档或引用原文时使用。通常先调用 webSearch 找到网址，再调用本工具。不要抓取用户没要求访问的私人网址。',
+          '读取一个或多个网页的正文。每次对每个网页最多返回 6000 字符，并附带 totalChars、truncated 和 nextStart。先传 start=0；若 truncated=true，用返回的 nextStart 继续读取下一段。适合确认搜索摘要细节、阅读官方长文档或引用原文。不要抓取用户没要求访问的私人网址。',
 
         inputSchema: z.object({
           urls: z
@@ -224,12 +262,13 @@ export async function POST(req: Request) {
     },
 
     // stopWhen：允许「调工具 → 读取结果 → 继续回答」这个循环。
-    // stepCountIs(3) = 最多 3 步，足够搜索一次再总结，也能防止无限调用。
     // 不写这个参数，AI SDK 默认在工具调用后就停下，不会生成最终回答。
-    // 搜索 → 抓正文 → 回答至少需要 3 步。
-    // 留到 5 步，是允许模型第一次抓取失败后换个链接再试一次。
+    // 普通模式最多 5 步：足够搜索、读取网页、失败后换链接，再生成回答。
+    // 研究模式最多 8 步：额外留给拆解问题、补充搜索和 start/nextStart 分段续读。
     // 这个上限必须有，否则模型可能反复调用工具，无限消耗额度。
-    stopWhen: stepCountIs(5),
+    // 注意：这里限制的是「步骤」，不是工具调用总次数；
+    // 同一步里模型可以并行调用多个工具，因此它不是严格的费用预算。
+    stopWhen: stepCountIs(research ? 8 : 5),
 
   });
 
@@ -241,7 +280,7 @@ export async function POST(req: Request) {
       stream: result.stream,
            // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
       // 拼进流里发给前端，前端会把它存到 message.metadata 上。
-      // metrics 里除 usage 外，现在多带两个字段：
+      // 除 usage 外，现在多带两个字段：
       //   model  这个请求用的是哪家厂商（存英文代号，如 deepseek）
       //   preset 用的是哪个角色（如 translate）
       // 为什么现在就要存：以后做「多模型并排」和「圆桌讨论」时，
