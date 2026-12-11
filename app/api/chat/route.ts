@@ -5,15 +5,17 @@
  *
  * 【这个文件是干什么的】
  * 浏览器把「整段对话 + 选了哪家厂商 + 角色预设 + 运行模式」POST 到这里，本文件负责：
- *   ① 校验请求、裁剪过长历史
+ *   ① 校验请求与限流（同一 IP 60 秒内最多 10 次），再裁剪过长历史
  *   ② 加载角色指令 / 研究模式指令，并检索本地知识库、把命中的资料拼进系统指令
  *   ③ 调用模型，拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
  *   ⑤ 生成结束时把 token 用量、工具统计和引用资料清单一起回传前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
- *
+ * * 限流特意排在所有步骤之前：被挡下的请求连请求体都不该解析，
+ * 更不该走到模型调用，这样才真正省下成本。
+
  * 【错误分两类，处理方式完全不同】
- * - 发生在「开始流之前」的错误（请求体坏了、key 没配、厂商名不认识）：
+ * - 发生在「开始流之前」的错误（请求体坏了、限流被挡、key 没配、厂商名不认识）：
  *   这时还没有流，只能自己 try/catch，返回一个带状态码的普通 Response。
  * - 发生在「流进行中」的错误（超时、厂商限流、网络断）：
  *   这时 HTTP 200 已经发出去了，无法再改状态码，只能通过 onError 把
@@ -45,6 +47,10 @@ import { webFetch } from '@/lib/tools/web-fetch';
 // 两个模块都只用到 node:fs / 纯计算，属于服务端专用，客户端不能 import。
 import { loadChunks } from '@/lib/knowledge';
 import { retrieve } from '@/lib/retrieve';
+// 限流：判断这个 IP 在 60 秒内是不是已经打了太多次。
+// 它是纯逻辑模块（不碰网络、不读环境变量），规则已由 tests/rate-limit.test.ts 验过。
+// 注意这里用项目统一的 @/ 别名（由 Next 编译），与测试文件里写 .ts 后缀是两回事。
+import { checkRateLimit } from '@/lib/rate-limit';
 
 
 export const maxDuration = 60;
@@ -167,9 +173,31 @@ function explain(error: unknown, timedOut: boolean, timeoutMs = TIMEOUT_MS) {
 }
 
 export async function POST(req: Request) {
+  // ⓪ 限流检查：必须放在整个 POST 的最前面。
+  // 【怎么认出「同一个人」】没做登录，只能用 IP 粗略区分。
+  // Vercel / 反向代理把原始 IP 放在 x-forwarded-for 里，格式常是
+  // 「真实IP, 代理1, 代理2」，所以取逗号前第一段并 trim 掉空格。
+  // 本地 npm run dev 直连时没有这个头，兜底成 'local'（本机共用一个名额）。
+  const forwarded = req.headers.get('x-forwarded-for');
+  const ip = forwarded?.split(',')[0]?.trim() || 'local';
+
+  // 不传第二个参数 now，生产环境就用真实的 Date.now()。
+  // 测试里传假时间是为了不 sleep，那是测试文件的写法，别照搬到这里。
+  const limit = checkRateLimit(ip);
+  if (!limit.allowed) {
+    // 429 = Too Many Requests，是「请求太频繁」的标准 HTTP 状态码。
+    // 中文文案会被前端 errorText() 原样透传（服务端已翻译，前端不重复翻译）。
+    // Retry-After 用秒告诉客户端至少等多久，和响应体里的数字保持一致。
+    return new Response(`请求太频繁，请约 ${limit.retryAfter} 秒后再试。`, {
+      status: 429,
+      headers: { 'Retry-After': String(limit.retryAfter) },
+    });
+  }
+
   // timedOut 会被闭包读取：流式过程中超时信号一触发就置 true，
   // 之后 explain() 才能知道「这次 AbortError 是超时，不是用户点停止」。
   let timedOut = false;
+
 
   // mode 可选：不传就是普通聊天；只有明确传 research 才开启研究模式
   let payload: { messages?: UIMessage[]; model?: string; preset?: string; mode?: string };
@@ -268,6 +296,8 @@ export async function POST(req: Request) {
     'X-Context-Dropped': String(dropped),
     // 方便在 DevTools / 命令行里直接看到这次命中了几块资料
     'X-Rag-Hits': String(hits.length),
+       // 限流：本次之后这个窗口还剩几次，方便 DevTools 观察名额递减
+    'X-RateLimit-Remaining': String(limit.remaining),
   };
 
   // ③ 造模型对象。这一步在「开始流之前」，抛错不会进流，
