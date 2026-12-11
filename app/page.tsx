@@ -11,6 +11,8 @@
  * 停止生成、把对话存到浏览器里（刷新不丢）、显示 token 用量和首字延迟，
  * 以及 v3 产品化补上的：首屏示例引导、窄屏适配、输入长度与失败提示边界、
  * 会话累计用量、把当前会话导出成 Markdown / JSON 文件。
+ * L4 又加了「圆桌模式」：勾选多家模型、选轮数，让它们依次发言再汇总；
+ * 界面上按「轮次 / 发言者」分组展示（详见 components/roundtable.tsx）。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -24,6 +26,13 @@
  *     → 服务端边生成边用 SSE 把片段推回来
  *     → useChat 自动更新 messages，界面随之重渲染
  *     → 一轮结束（status 变 ready）后把消息写进 localStorage
+ *
+ * 【圆桌模式怎么复用这条链路，而没有第二个 useChat】
+ *   transport 上的 prepareSendMessagesRequest 会在发请求前看一眼 body：
+ *   带 roundtable 配置就把 api 换成 /api/roundtable，并把配置摊平进请求体；
+ *   没带就原样走 /api/chat。所以 messages / status / error / stop / regenerate
+ *   仍然是同一套，Home() 里只多了三个「界面配置」状态（开关、勾选、轮数），
+ *   不与 useChat 的内部状态耦合 —— 这正是当初为 L4 留的纪律。
  *
  * 【几个新手名词】
  * - hook：useXxx 开头的函数，是 React 提供的「能力」，只能在组件里调用。
@@ -57,10 +66,17 @@ import { DefaultChatTransport, type UIMessage } from 'ai';
 import { Markdown } from '@/components/markdown';
 // 工具调用卡片：把流式返回的 webSearch 片段显示成「搜索中 / 完成 / 来源」
 import { ToolCards } from '@/components/tool-card';
+// L4 圆桌视图：把一条助手消息里的多块「发言」按轮次 / 发言者分组显示。
+// 它和 ToolCards 一样只接收 parts，不碰 useChat 的状态。
+import { RoundtableView, extractTurns } from '@/components/roundtable';
 
 // 预设角色清单：PRESETS 是下拉框的选项，DEFAULT_PRESET_ID 是初始值。
 // route.ts 用的是同一份文件，保证前后端认的是同一批 id，不会写岔。
 import { PRESETS, DEFAULT_PRESET_ID } from '@/lib/presets';
+// L4 圆桌的「数量上限」常量。为什么客户端能 import 服务端也在用的文件：
+// lib/roundtable.ts 是纯逻辑，不读环境变量、不碰 API key，
+// 前后端共用同一份上限，界面提示才不会和后端的校验对不上。
+import { MAX_MODELS, MIN_MODELS } from '@/lib/roundtable';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -115,6 +131,21 @@ type ChatMetadata = {
     score: number;     // 相关度 0~1，显示时保留两位小数
     matched: string[]; // 命中了哪些词，用来解释「为什么引用它」
   }[];
+  /**
+   * L4 圆桌：这条助手消息是「一场圆桌讨论」时的规模信息。
+   * 服务端在流的 start / finish 时写进 messageMetadata，客户端合并到这里。
+   * 普通聊天消息没有这个字段，界面据此不显示圆桌标记、导出也不拼发言块。
+   * 身份信息依旧放 metadata，不塞正文 —— 沿用当初为多模型留的约定。
+   */
+  roundtable?: {
+    models?: string[];   // 参与了哪几家
+    rounds?: number;     // 讨论了几轮
+    turns?: number;      // 一共几次发言（含最后的汇总）
+    completed?: number;  // 成功完成的发言数
+    calls?: number;      // 实际模型调用次数
+  };
+  /** L4 预留的「阶段」字段，和 model / round 是一组；老消息没有就是 undefined */
+  stage?: string;
 };
 
 
@@ -273,6 +304,39 @@ const sessionTitle = (sessions: ChatSession[], activeId: string) =>
   sessions.find(s => s.id === activeId)?.title ?? '新会话';
 
 /**
+ * roundtableMarkdown(message)：把一条圆桌消息的「发言块」拼成导出用的 Markdown。
+ *
+ * 【为什么需要它】
+ * 圆桌助手消息的 parts 里没有 text 片段，只有 data-roundtable 数据片段。
+ * 如果照旧用 textOf() 取正文，导出的 .md 会变成一句「（无文本内容）」，
+ * 屏幕上明明看得见讨论，文件里却什么都没有 —— 属于「看得见但导不出」的 bug。
+ * 这里复用 components/roundtable.tsx 导出的 extractTurns()，
+ * 保证清洗与排序规则和界面完全一致。
+ *
+ * 【排版】轮次用 ### 小标题，每块发言用加粗的模型名开头，
+ * 失败块写中文原因，成功块写原始 Markdown 正文（不渲染、不改写）。
+ */
+function roundtableMarkdown(message: ChatUIMessage): string {
+  const turns = extractTurns(message.parts);
+  if (turns.length === 0) return '';
+  const lines: string[] = [];
+  let currentRound = -1;
+  for (const t of turns) {
+    // 换轮时插一个小标题；同一轮的多家发言连续排列
+    if (t.round !== currentRound) {
+      currentRound = t.round;
+      lines.push('', `### ${t.stage === 'summary' ? '汇总' : `第 ${t.round} 轮`}`, '');
+    }
+    const badge = t.stage === 'summary' ? ' · 汇总' : '';
+    const failed = t.status === 'failed';
+    lines.push(`**${t.modelLabel}${badge}**${failed ? '（发言失败）' : ''}`, '');
+    lines.push(failed ? (t.error ?? '发言失败') : (t.text.trim() || '（无文本内容）'), '');
+    if (t.usage) lines.push(`> 用量：${t.usage.totalTokens ?? '—'} tokens`, '');
+  }
+  return lines.join('\n').trim();
+}
+
+/**
  * buildMarkdown(title, messages)：把会话拼成一份能直接读的 Markdown 文档。
  * 每条消息用「## 你 / ## 助手」分段，正文用 textOf() 取原文；
  * 助手消息再附上用量、工具统计、引用资料，方便离线回看「依据是什么」。
@@ -287,7 +351,9 @@ function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
     '',
   ];
   for (const m of messages) {
-    lines.push(`## ${m.role === 'user' ? '你' : '助手'}`, '', textOf(m).trim() || '（无文本内容）', '');
+    // 圆桌消息用发言块当正文；普通消息仍用 textOf() 取原始 Markdown。
+    const body = m.role === 'assistant' ? (roundtableMarkdown(m) || textOf(m).trim()) : textOf(m).trim();
+    lines.push(`## ${m.role === 'user' ? '你' : '助手'}`, '', body || '（无文本内容）', '');
     if (m.role === 'assistant') {
       const u = m.metadata?.usage;
       if (u) lines.push(`> 用量：${u.totalTokens ?? '—'} tokens（输入 ${u.inputTokens ?? '—'} / 输出 ${u.outputTokens ?? '—'}）`, '');
@@ -359,6 +425,12 @@ export default function Home() {
   // 用字符串字面量类型，写错值 TypeScript 会直接报错，比 boolean 更容易扩展第三种模式。
   // 和 preset 一样是「只影响之后新发的消息」，不改历史，所以不需要存进 localStorage。
   const [mode, setMode] = useState<'chat' | 'research'>('chat');
+  // ── L4 圆桌模式的三个「界面配置」状态 ──────────────────────
+  // 它们只是用户勾选了什么，不读写 useChat 的 messages / status，
+  // 所以不算往 Home() 里堆与单个 useChat 耦合的状态（当初为 L4 定的纪律③）。
+  const [roundtableOn, setRoundtableOn] = useState(false);   // 是否开启圆桌
+  const [rtModels, setRtModels] = useState<string[]>([]);      // 勾选参与的模型代号
+  const [rtRounds, setRtRounds] = useState(1);                 // 讨论轮数 1 或 2
 
   const [sessions, setSessions] = useState<ChatSession[]>([]); // 左侧会话列表
   const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
@@ -384,6 +456,9 @@ export default function Home() {
         const usable = list.filter(m => m.configured);   // 只留配好 key 的
         setOptions(usable);
         if (usable.length > 0) setSelected(usable[0].id); // 默认选中第一个
+        // 圆桌默认勾选前两家：一打开开关就能用，不用先手动点两下。
+        // 不足两家时是空数组，界面会提示「至少需要 2 家」并禁用发送。
+        setRtModels(usable.slice(0, 2).map(m => m.id));
       })
       .catch(() => setOptions([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }]));
   }, []);
@@ -392,9 +467,37 @@ export default function Home() {
    * transport：告诉 useChat「把消息发到哪个接口」。
    * useMemo 让它只创建一次；如果每次渲染都 new 一个新的，
    * 会打断正在进行的流式请求。
+   *
+   * 【L4：同一个 transport 怎么把圆桌请求送到另一个接口】
+   * prepareSendMessagesRequest 会在每次发请求前被调用，能在这一刻
+   * 改 api、改 body。它从参数 body 里读「本次」的圆桌配置：
+   *   带 roundtable → api 改 /api/roundtable，配置摊平进请求体
+   *   没带         → 原样走 /api/chat（body 与 SDK 默认结构一致）
+   * 所以不需要第二个 useChat、不需要第二个 transport。
+   *
+   * ⚠️ 配置绝不能从组件闭包里读：transport 用 useMemo([]) 只创建一次，
+   * 闭包会锁死第一次渲染的 roundtableOn=false，之后再切开关也没用。
+   * 读参数 body 就没有这个问题 —— 每次 sendMessage 传的都是当前值。
+   * （这和 submit() 里 mode 必须每次传进 body 是同一个坑。）
+   *
+   * 另一个容易漏的点：一旦提供了这个函数，SDK 就**不再**自动往 body 里
+   * 放 messages / id / trigger / messageId，必须自己补齐，
+   * 否则服务端收到空 messages 会回 400。下面 base 就是补齐后的结果。
    */
   const transport = useMemo(
-    () => new DefaultChatTransport<ChatUIMessage>({ api: '/api/chat' }),
+    () => new DefaultChatTransport<ChatUIMessage>({
+      api: '/api/chat',
+      prepareSendMessagesRequest: ({ body, messages, id, trigger, messageId }) => {
+        const b = (body ?? {}) as Record<string, unknown>;
+        // 还原 SDK 默认会带的四个字段，保证普通聊天路径一字不差
+        const base = { ...b, id, messages, trigger, messageId };
+        const cfg = b.roundtable;
+        if (!cfg || typeof cfg !== 'object') return { body: base };
+        // ...cfg 把 { models, rounds } 摊到顶层，正好是 /api/roundtable 期待的字段名；
+        // 同时保留 model / preset / mode，服务端只取自己需要的几个。
+        return { api: '/api/roundtable', body: { ...base, ...(cfg as object) } };
+      },
+    }),
     [],
   );
 
@@ -559,13 +662,17 @@ export default function Home() {
    *      按回车提交表单，所以函数里必须再挡一次，且不清空输入（留着让用户删减）。
    * 然后记开始时间、重置上一轮的首字延迟、把消息交给 useChat，清空输入框。
    * body 里要带三个「当前选中的值」：model（厂商）、preset（角色）、mode（模式），
-   * 它们会原样进 POST /api/chat 的请求体；不传服务端就收不到。
+   * 它们会原样进 POST 的请求体；不传服务端就收不到。
+   * L4 圆桌开启时再多带一个 roundtable 配置对象，
+   * transport 看到它就改道 /api/roundtable（见上面 transport 的说明）。
    * 最后更新会话标题：只有还叫「新会话」时才用第一句话覆盖，之后不再改。
    */
   function submit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     const text = input.trim();
     if (!text || tooLong || busy || !activeId) return;
+    // 圆桌开关打开但不足 2 家时，界面已禁用发送，这里再挡一次（回车提交绕不过去）
+    if (roundtableOn && rtModels.length < 2) return;
     clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
     startedAtRef.current = performance.now();
     setTtft(null);
@@ -574,7 +681,13 @@ export default function Home() {
     // 它们不属于 transport 的固定配置，不传服务端就收不到。
     // ⚠️ 不能把 mode 写进上面的 transport：它用 useMemo([]) 只创建一次，
     // 闭包会锁死第一次渲染的 'chat'，之后切换下拉发出去的还是旧值。
-    void sendMessage({ text }, { body: { model: selected, preset, mode } });
+    // 圆桌配置只在「开关打开且至少 2 家」时才带：
+    // transport 的 prepareSendMessagesRequest 看到 body.roundtable 就改道 /api/roundtable。
+    // 不把它写进 transport 的构造参数，是为了避开 useMemo([]) 的闭包陷阱。
+    const rtBody = roundtableOn && rtModels.length >= 2
+      ? { roundtable: { models: rtModels, rounds: rtRounds } }
+      : {};
+    void sendMessage({ text }, { body: { model: selected, preset, mode, ...rtBody } });
 
     setInput('');
     setSessions(prev => prev.map(s => s.id === activeId
@@ -598,7 +711,12 @@ export default function Home() {
     // 只传 model 不传 mode，用户选了「深度研究」重试却退回普通聊天。
     // sendMessage 和 regenerate 两个调用点必须同时改，
     // 否则会出现「同样的消息，重试前后风格 / 查证流程不一样」。
-    void regenerate({ body: { model: selected, preset, mode } });
+    // 圆桌消息重试时也要带配置，否则 regenerate 会退回普通聊天接口，
+    // 变成「同样的消息，重试后却只有一家回答」。和 submit() 保持同一份写法。
+    const rtBody = roundtableOn && rtModels.length >= 2
+      ? { roundtable: { models: rtModels, rounds: rtRounds } }
+      : {};
+    void regenerate({ body: { model: selected, preset, mode, ...rtBody } });
   }
   /**
    * copyMessage(message)：把一条助手消息的纯文本复制到剪贴板。
@@ -718,7 +836,8 @@ export default function Home() {
    *          比 h-screen 更准：手机地址栏收起时不会多出一截空白。
    * <aside>  窄屏占满宽度，且整体限高 45vh、超出可滚动，
    *          避免会话一多就把聊天区挤没；宽屏恢复 w-48 固定侧栏。
-   *          内容：「＋ 新建会话」→ 会话列表 → 角色 / 模型 / 模式三个下拉。
+   *          内容：「＋ 新建会话」→ 会话列表 → 角色 / 模型 / 模式三个下拉
+   *          → L4 圆桌配置（开关 + 多选 + 轮数）→ 会话统计与导出。
    * <section> 占剩余宽度与高度；min-h-0 是关键 —— 没有它，里面消息区的
    *           overflow-y-auto 在 flex 容器里不会生效，长对话会把整页撑长。
    *
@@ -734,12 +853,14 @@ export default function Home() {
    *   text-sm = 小字号、dark:bg-zinc-800 = 深色模式下的背景色、
    *   disabled:opacity-40 = 禁用时变半透明、overflow-y-auto = 内容多了可滚动。
    *
-   * 消息渲染的两个关键点：
+   * 消息渲染的三个关键点：
    *   - 文本要遍历 message.parts，只显示 type === 'text' 的片段（7.x 没有 message.content）
    *   - 助手消息若带 metadata.usage，就在气泡下方显示输入/输出/合计 token；
    *     厂商没返回时显示「—」，不会出现 undefined
+   *   - L4 圆桌消息没有 text 片段、只有 data-roundtable 片段，
+   *     改由 components/roundtable.tsx 按轮次分组展示（导出也走同一份提取逻辑）
    * 生成中（busy）把「发送」按钮换成「停止」，点击 stop() 会连带取消服务端请求
-   * （因为 /api/chat 里传了 abortSignal: req.signal）。
+   * （因为两个接口里都传了 abortSignal: req.signal）。
    */
   return (
     <main className="mx-auto flex h-dvh max-w-5xl flex-col gap-4 p-4 sm:p-6 lg:flex-row">
@@ -790,6 +911,71 @@ export default function Home() {
           </select>
         </div>
 
+        {/* ── L4 圆桌讨论配置 ────────────────────────────────
+            开关 + 模型多选 + 轮数，属于「这一轮怎么生成」的设置，
+            所以放在模式下面、会话统计上面。
+            生成中全部禁用：中途改勾选会让正在跑的那场讨论和界面不一致。 */}
+        <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
+          <label className="flex items-start gap-2">
+            {/* 用原生 checkbox：a11y 上自带可聚焦、可用空格切换，比自绘按钮省事 */}
+            <input type="checkbox" checked={roundtableOn} disabled={busy}
+              onChange={e => setRoundtableOn(e.target.checked)} className="mt-0.5" />
+            <span>圆桌讨论（多家模型依次发言再汇总）</span>
+          </label>
+
+          {roundtableOn && (
+            <div className="mt-1 flex flex-col gap-1">
+              <div className="text-zinc-500">
+                参与模型（至少 {MIN_MODELS} 家，最多 {MAX_MODELS} 家）
+              </div>
+              {/* 选项直接来自 /api/models 返回的 options：只有配好 key 的才出现，
+                  和后端 parseRoundtable 的白名单用的是同一批数据。 */}
+              <div className="flex flex-col gap-1">
+                {options.map(m => (
+                  <label key={m.id} className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={rtModels.includes(m.id)}
+                      onChange={e => setRtModels(prev => {
+                        if (e.target.checked) {
+                          // 到上限就不再加：界面上未勾选的自然保持灰着，
+                          // 后端 parseRoundtable 也有同样的数量校验，两道防线。
+                          if (prev.length >= MAX_MODELS) return prev;
+                          return [...prev, m.id];
+                        }
+                        return prev.filter(id => id !== m.id);
+                      })}
+                    />
+                    <span>{m.label}</span>
+                  </label>
+                ))}
+              </div>
+
+              <div className="mt-1 flex items-center gap-2">
+                <span className="text-zinc-500">轮数</span>
+                <select value={rtRounds} disabled={busy}
+                  onChange={e => setRtRounds(Number(e.target.value))}
+                  className="rounded border px-2 py-1 text-xs">
+                  {/* 1 / 2 对应 lib/roundtable.ts 的 MAX_ROUNDS=2，改上限时这里要同步 */}
+                  <option value={1}>1 轮</option>
+                  <option value={2}>2 轮（交叉回应）</option>
+                </select>
+              </div>
+
+              {/* 不足 2 家时给出明确原因，同时 submit() 里也有一道守卫 */}
+              {rtModels.length < MIN_MODELS && (
+                <div className="text-red-600 dark:text-red-400">
+                  至少选择 {MIN_MODELS} 家模型才能开始圆桌
+                </div>
+              )}
+              <div className="text-zinc-400 opacity-80">
+                圆桌不联网、不调用工具；按发言次数计费
+              </div>
+            </div>
+          )}
+        </div>
+
         {/* 本会话统计与导出（v3 产品化第 ④ 步）。
             放在侧栏底部而不是消息操作栏：它描述的是「整个会话」，
             不是某一条消息。border-t 只是一条视觉分隔线。 */}
@@ -834,7 +1020,8 @@ export default function Home() {
             <div className="mx-auto max-w-xl py-4 text-center sm:py-8">
               <h2 className="text-lg font-semibold">你好，我是 StardustChat</h2>
               <p className="mt-2 text-sm text-zinc-500">
-                可以普通聊天、联网查证、检索本地知识库，也能切换角色和模型。
+                可以普通聊天、联网查证、检索本地知识库、切换角色和模型；
+                也能在左侧打开「圆桌讨论」，让多家模型依次发言再汇总。
                 点一个示例开始，或者直接在下面输入框里提问。
               </p>
 
@@ -875,8 +1062,15 @@ export default function Home() {
                   {/* 工具卡片放在回答上方：先看到搜索过程，再看到基于结果生成的回答 */}
                   <ToolCards parts={message.parts} />
 
-                  {/* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */}
-                  {textOf(message) && <Markdown text={textOf(message)} />}
+                  {/* L4：圆桌消息走「按轮次 / 发言者分组」的视图；
+                      普通消息仍走原来的 Markdown 渲染。
+                      判断用 extractTurns()，和导出、组件内部是同一份清洗规则。 */}
+                  {extractTurns(message.parts).length > 0 ? (
+                    <RoundtableView parts={message.parts} />
+                  ) : (
+                    /* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */
+                    textOf(message) && <Markdown text={textOf(message)} />
+                  )}
 
                   {/* 引用资料：只在真的检索命中时显示，放在回答下方、同一张卡片里。
                       为什么不塞进底部操作栏：那一行已经放了用量 / 工具 / 按钮，
@@ -953,6 +1147,15 @@ export default function Home() {
                   {message.metadata?.toolStats?.research && (
                     <span className="opacity-60">· 研究模式</span>
                   )}
+
+                  {/* L4 圆桌标记：服务端在流的 start / finish 时写进 messageMetadata，
+                      普通聊天没有这个字段就不显示。它描述的是「这一整场讨论」，
+                      所以放在消息级操作栏，而不是某一块发言的卡片里。 */}
+                  {message.metadata?.roundtable && (
+                    <span className="opacity-60">
+                      {`· 圆桌 ${message.metadata.roundtable.models?.length ?? '—'} 家 · ${message.metadata.roundtable.rounds ?? '—'} 轮 · ${message.metadata.roundtable.turns ?? '—'} 次发言`}
+                    </span>
+                  )}
                 </div>
               )}
 
@@ -989,8 +1192,9 @@ export default function Home() {
             {busy ? (
               <button type="button" onClick={() => stop()} className="rounded border px-4 py-2 text-sm">停止</button>
             ) : (
-              // 禁用条件除了「空内容」再加「超长」，和 submit() 里的守卫一致
-              <button type="submit" disabled={!input.trim() || tooLong}
+              // 禁用条件除了「空内容」「超长」再加「圆桌不足 2 家」，
+              // 三处守卫（按钮 / submit / 后端校验）保持一致
+              <button type="submit" disabled={!input.trim() || tooLong || (roundtableOn && rtModels.length < MIN_MODELS)}
                 className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black">发送</button>
             )}
           </div>

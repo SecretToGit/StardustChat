@@ -36,7 +36,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createDeepSeek } from '@ai-sdk/deepseek';
 // @ai-sdk/openai-compatible 是「万能适配器」：只要某家厂商提供
-// OpenAI 兼容接口（硅基流动 / 通义千问 / GLM / Kimi / 本地 Ollama 等），
+// OpenAI 兼容接口（硅基流动 / 腾讯云 TokenHub / 通义千问 / GLM / Kimi / 本地 Ollama 等），
 // 改一个 baseURL 就能接，不必为每家单独装一个包。
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 
@@ -45,7 +45,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
  * 好处：以后哪里把名字写错（例如 'deepsek'），编辑器会立刻标红，
  * 不用等到运行时才发现问题。
  */
-export type ModelId = 'openai' | 'anthropic' | 'google' | 'deepseek' | 'compat';
+export type ModelId = 'openai' | 'anthropic' | 'google' | 'deepseek' | 'compat' | 'tencent';
 
 /**
  * ModelEntry：注册表里每一行的形状（有哪几个字段、各是什么类型）。
@@ -53,12 +53,17 @@ export type ModelId = 'openai' | 'anthropic' | 'google' | 'deepseek' | 'compat';
  * - label  ：显示给用户看的名字
  * - envKey ：这家厂商的密钥放在哪个环境变量里（只存「变量名」，不存值）
  * - model  ：默认使用的模型名（厂商会更新模型名，改这一列即可）
+ * - baseURLEnv：可选。只有「OpenAI 兼容端点」才需要，登记服务器地址的变量名；
+ *               官方厂商（OpenAI / Anthropic / Google / DeepSeek）的 SDK 自带地址，不用填。
+ *               有了它，多家兼容端点可以共用同一段 resolveModel 逻辑，
+ *               每家读自己的地址、互不影响 —— 这是 L4 多厂商的基础。
  */
 type ModelEntry = {
   id: ModelId;
   label: string;
   envKey: string;
   model: string;
+  baseURLEnv?: string;   // 字段名后的 ? 表示「这一列可以省略」
 };
 
 /**
@@ -66,7 +71,7 @@ type ModelEntry = {
  *
  * 加一家的三步：
  *   ① 在 .env.local 里加一行对应的密钥
- *   ② 在这个数组里加一项
+ *   ② 在这个数组里加一项（兼容端点还要填 baseURLEnv 指向自己的地址变量）
  *   ③ 在下面 resolveModel 的 switch 里加一个 case
  * 其余代码（聊天页、两个接口）一行都不用动 —— 这就是「注册表模式」的好处。
  *
@@ -80,7 +85,14 @@ export const MODELS: ModelEntry[] = [
   { id: 'deepseek',  label: 'DeepSeek',  envKey: 'DEEPSEEK_API_KEY',              model: 'deepseek-chat' },
   // 兼容端点的 model 名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
   // 现在配的是硅基流动，用「厂商/模型」格式；若换回百炼要改成 qwen-plus。
+  // 兼容端点的 model 名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
+  // 现在配的是硅基流动，用「厂商/模型」格式；若换回百炼要改成 qwen-plus。
   { id: 'compat',    label: '兼容端点',   envKey: 'COMPAT_API_KEY',                model: 'Qwen/Qwen3.8-27B' },
+  // 第二家兼容端点：腾讯云 TokenHub（按量调用站点）。
+  // 它一家就聚合了混元 / DeepSeek / GLM / Kimi / MiniMax 等模型，
+  // model 名要填控制台「模型广场」里的准确调用名，这里先用 hy4-flash。
+  // baseURLEnv 指向自己的地址变量，和硅基流动的 COMPAT_BASE_URL 互不干扰。
+  { id: 'tencent',   label: '腾讯云',     envKey: 'TOKENHUB_API_KEY',              model: 'hy4-flash', baseURLEnv: 'TOKENHUB_BASE_URL' },
 ];
 
 /**
@@ -135,13 +147,21 @@ export function resolveModel(id: string) {
       return createGoogleGenerativeAI({ apiKey })(entry.model);
     case 'deepseek':
       return createDeepSeek({ apiKey }).chat(entry.model);
-    case 'compat': {
+    // compat（硅基流动）和 tencent（腾讯云 TokenHub）都是 OpenAI 兼容端点，
+    // 共用同一段逻辑：按各自的 baseURLEnv 读地址，再交给同一个适配器。
+    // 不写两份重复代码，是「注册表模式」的意义，也是 L4 能加第三家的关键。
+    case 'compat':
+    case 'tencent': {
       // 兼容端点除了密钥，还需要一个服务器地址（baseURL）。
-      const baseURL = process.env.COMPAT_BASE_URL;
-      if (!baseURL) throw new Error('兼容端点未配置 COMPAT_BASE_URL');
+      // baseURLEnv 登记的是「变量名」而不是地址本身，密钥绝不写进这张表。
+      // compat 没填这个字段，兜底读老变量 COMPAT_BASE_URL，旧配置不受影响。
+      const baseURLEnv = entry.baseURLEnv ?? 'COMPAT_BASE_URL';
+      const baseURL = process.env[baseURLEnv];
+      if (!baseURL) throw new Error(`${entry.label} 未配置 ${baseURLEnv}`);
       // 注意：openai-compatible 的 provider 没有 .chat()，必须直接调用
       // 写成 .chat(模型名) 会运行时报 "pc.chat is not a function"。
-      return createOpenAICompatible({ name: 'compat', baseURL, apiKey })(entry.model);
+      // name 用 id，报错信息里就能看出是哪一家兼容端点出的问题。
+      return createOpenAICompatible({ name: entry.id, baseURL, apiKey })(entry.model);
     }
     default:
       // 理论上走不到这里（ModelId 联合类型已经限制住了），留着是防御性写法。

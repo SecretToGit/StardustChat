@@ -11,7 +11,7 @@
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
  *   ⑤ 生成结束时把 token 用量、工具统计和引用资料清单一起回传前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
- * * 限流特意排在所有步骤之前：被挡下的请求连请求体都不该解析，
+ * 限流特意排在所有步骤之前：被挡下的请求连请求体都不该解析，
  * 更不该走到模型调用，这样才真正省下成本。
 
  * 【错误分两类，处理方式完全不同】
@@ -296,7 +296,7 @@ export async function POST(req: Request) {
     'X-Context-Dropped': String(dropped),
     // 方便在 DevTools / 命令行里直接看到这次命中了几块资料
     'X-Rag-Hits': String(hits.length),
-       // 限流：本次之后这个窗口还剩几次，方便 DevTools 观察名额递减
+    // 限流：本次之后这个窗口还剩几次，方便 DevTools 观察名额递减
     'X-RateLimit-Remaining': String(limit.remaining),
   };
 
