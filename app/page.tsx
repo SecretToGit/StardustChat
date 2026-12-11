@@ -8,7 +8,9 @@
  * 【这个文件是干什么的】
  * 左侧是会话列表（新建 / 切换 / 删除），右侧是消息区和输入框。
  * 它负责：选厂商、发消息、把模型一个字一个字蹦出来的过程显示出来、
- * 停止生成、把对话存到浏览器里（刷新不丢）、显示 token 用量和首字延迟。
+ * 停止生成、把对话存到浏览器里（刷新不丢）、显示 token 用量和首字延迟，
+ * 以及 v3 产品化补上的：首屏示例引导、窄屏适配、输入长度与失败提示边界、
+ * 会话累计用量、把当前会话导出成 Markdown / JSON 文件。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -129,6 +131,51 @@ const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
 const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
+
+/**
+ * 首屏示例问题（v3 产品化第 ① 步）。
+ *
+ * 【这是什么】
+ * 一份写死的「示例问题」清单。用户第一次打开页面、或刚点了「新建会话」时，
+ * 消息区会显示 4 个按钮，点一下就把对应文字填进输入框（不直接发送）。
+ *
+ * 【为什么放在所有函数外面（模块顶层）】
+ * 它是一份永远不变的静态配置，不是「状态」—— 不需要 useState，
+ * 也没必要每次界面重渲染都重新创建一份。放在 Home() 外面还顺带守住一条
+ * 长期约定：以后做多模型圆桌会重构 Home()，顶层常量不会跟着受影响。
+ *
+ * 【四条分别对应什么】
+ * 特意挑了项目里已经真实做出来的四种能力，不是随便凑的例子：
+ *   问答   = v0 基础聊天          联网   = v1 的 webSearch / webFetch
+ *   知识库 = v2 的本地 RAG        角色   = v0.5 的 preset 预设
+ * 这样新用户看一眼就知道这个应用能干什么。
+ */
+const STARTER_PROMPTS = [
+  { label: '问答', text: '用一句话解释什么是 RAG，再说说它和微调的区别' },
+  { label: '联网', text: '联网查一下 Next.js 16 的 Cache Components 是什么，并给出依据' },
+  { label: '知识库', text: '根据知识库说明这个项目的 API key 约束' },
+  { label: '角色', text: '把下面这句润色成正式邮件：明天下午的会我可能晚到十分钟' },
+];
+
+/**
+ * MAX_INPUT_CHARS（v3 产品化第 ③ 步）：单条消息允许输入的最大字符数。
+ *
+ * 【为什么需要它】
+ * 服务端 app/api/chat/route.ts 有个 MAX_CONTEXT_CHARS = 12000 的「上下文预算」，
+ * truncate() 会把装不下的旧消息丢掉。如果用户一次粘贴了超过 12000 字的长文，
+ * 连这一条本身都装不下，上下文会被裁成空数组，服务端只能回一句
+ * 「没有可发送的用户消息」—— 用户完全看不懂发生了什么。
+ * 所以前端提前拦住：定一个比 12000 小的数，留出余量给历史消息、工具说明和回答。
+ *
+ * 【为什么是「软上限」而不是给输入框加 maxLength 属性】
+ * maxLength 会静默截断粘贴进来的内容：用户粘了一篇文章，只看到前半段，
+ * 后半段凭空消失，还不知道为什么。这里改用「允许输入 + 实时显示字数 +
+ * 超限时禁用发送并说明原因」，信息不丢、原因可见，体验更可控。
+ *
+ * 它也是一份顶层静态配置，不放进 Home()，理由和 STARTER_PROMPTS 一样。
+ */
+const MAX_INPUT_CHARS = 8000;
+
 /**
  * presetLabel(id)：把预设 id 翻译成中文名，用来在消息下方标「这条是哪个角色答的」。
  * 找不到就返回空字符串 —— 早期存下来的消息没有 preset 字段，界面上自然不显示。
@@ -160,15 +207,143 @@ function toolSummary(stats?: ChatMetadata['toolStats']) {
 const textOf = (message: ChatUIMessage) =>
   message.parts.map(part => (part.type === 'text' ? part.text : '')).join('');
 /**
- * errorText(error)：前端侧的最后一层翻译。
- * 服务端已经给了中文，但有一种情况它管不到：
- * 请求根本发不出去（dev server 没启动 / 断网），此时 error.message
- * 是浏览器给的 "Failed to fetch"，得在这里换成人话。
+ * errorText(error)：前端侧的最后一层兜底（v3 产品化第 ③ 步）。
+ *
+ * 【分工】服务端 app/api/chat/route.ts 的 explain() 已经把 401 / 429 /
+ * 超时 / 厂商网络错误都翻成了中文，这里原样显示，绝不重复翻译 ——
+ * 否则「API key 无效」可能被改写成含糊的「出错了」，反而丢信息。
+ *
+ * 【前端只管两种服务端管不到的情况】
+ *   ① 请求根本发不出去（dev server 没启动 / 断网）：浏览器给的是英文
+ *      "Failed to fetch" / "Load failed"，换成人话并给出可操作的检查项。
+ *   ② error.message 是空的：流式中断时偶尔会拿到一个没有文案的 Error，
+ *      直接显示会是一片空白，补一句兜底提示。
  */
-const errorText = (error: Error) =>
-  /failed to fetch|networkerror|load failed/i.test(error.message)
-    ? '连不上服务器：请确认 npm run dev 仍在运行、网络是否正常。'
-    : error.message;
+const errorText = (error: Error) => {
+  const msg = error?.message?.trim() ?? '';
+  // ② 空文案兜底放最前面：没有文字就无从判断是不是网络错误
+  if (!msg) return '请求失败，但没有返回具体原因；可以点下方「重试」再试一次。';
+  // ① 浏览器原生的网络失败提示，统一成一句能照着做的话
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return '连不上服务器：请确认 npm run dev 仍在运行、网络是否正常。';
+  }
+  // 其余一律原样：服务端已经翻译好了
+  return msg;
+};
+
+/**
+ * ── 会话导出与累计用量（v3 产品化第 ④ 步）────────────────────────
+ *
+ * 【为什么这几个函数都放在组件外面】
+ * 它们只做「把 messages 变成一段文本 / 一个数字」，不读状态、不碰界面，
+ * 是纯函数。放顶层既方便单独理解，也不会往 Home() 里堆与 useChat 耦合的
+ * 代码（这是为以后做多模型圆桌留的纪律）。
+ */
+
+/** 一个会话的累计用量：输入 / 输出 / 合计 token，以及有账单的轮数 */
+type SessionUsage = { input: number; output: number; total: number; rounds: number };
+
+/**
+ * sessionUsage(messages)：算「整个会话」一共花了多少 token。
+ *
+ * 为什么可以直接相加：每条助手消息上的 usage 是「那一轮请求」的账单，
+ * 输入 token 包含当时送进去的整段上下文。多轮对话里上下文会重复出现，
+ * 但那是真实发生过的多次请求，累加起来就是这轮会话的实际消耗 ——
+ * 不是算重了，账单本来就是按次计的。
+ *
+ * rounds 单独记「有几轮带用量」：老消息或没返回用量的厂商用 ?? 0 跳过，
+ * 不让界面显示 NaN；一条都没有时界面改显示「暂无用量记录」。
+ */
+function sessionUsage(messages: ChatUIMessage[]): SessionUsage {
+  const acc: SessionUsage = { input: 0, output: 0, total: 0, rounds: 0 };
+  for (const m of messages) {
+    if (m.role !== 'assistant') continue;   // 用户消息不产生账单
+    const u = m.metadata?.usage;
+    if (!u) continue;                        // 老消息 / 厂商没返回，跳过
+    acc.input += u.inputTokens ?? 0;
+    acc.output += u.outputTokens ?? 0;
+    acc.total += u.totalTokens ?? ((u.inputTokens ?? 0) + (u.outputTokens ?? 0));
+    acc.rounds += 1;
+  }
+  return acc;
+}
+
+/** sessionTitle(...)：找当前会话标题，用于导出文件名和文档标题；找不到就退回「新会话」 */
+const sessionTitle = (sessions: ChatSession[], activeId: string) =>
+  sessions.find(s => s.id === activeId)?.title ?? '新会话';
+
+/**
+ * buildMarkdown(title, messages)：把会话拼成一份能直接读的 Markdown 文档。
+ * 每条消息用「## 你 / ## 助手」分段，正文用 textOf() 取原文；
+ * 助手消息再附上用量、工具统计、引用资料，方便离线回看「依据是什么」。
+ * 刻意不改动正文 —— 导出的是原始 Markdown 源码，不是渲染后的样子。
+ */
+function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
+  const usage = sessionUsage(messages);
+  const lines: string[] = [
+    `# ${title}`,
+    '',
+    `> 导出自 StardustChat · ${new Date().toISOString().slice(0, 10)} · 共 ${messages.length} 条消息 · 累计 ${usage.total} tokens`,
+    '',
+  ];
+  for (const m of messages) {
+    lines.push(`## ${m.role === 'user' ? '你' : '助手'}`, '', textOf(m).trim() || '（无文本内容）', '');
+    if (m.role === 'assistant') {
+      const u = m.metadata?.usage;
+      if (u) lines.push(`> 用量：${u.totalTokens ?? '—'} tokens（输入 ${u.inputTokens ?? '—'} / 输出 ${u.outputTokens ?? '—'}）`, '');
+      const ts = toolSummary(m.metadata?.toolStats);
+      if (ts) lines.push(`> 工具：${ts}`, '');
+      const cs = m.metadata?.citations;
+      if (cs?.length) {
+        lines.push('> 引用资料：', '');
+        cs.forEach((c, i) => lines.push(`> [${i + 1}] ${c.title} · 相关度 ${c.score.toFixed(2)} · 命中 ${c.matched.join(' / ')}`));
+        lines.push('');
+      }
+    }
+  }
+  return lines.join('\n');
+}
+
+/**
+ * buildJson(title, messages)：导出结构化 JSON，保留 messages 原样。
+ * 和 Markdown 的区别：这里连 parts、metadata 都完整留下，便于以后做
+ * 「导入恢复」或拿去分析。JSON.stringify 第三个参数 2 是缩进空格数，
+ * 让人直接打开文件时也能读。
+ */
+function buildJson(title: string, messages: ChatUIMessage[]): string {
+  return JSON.stringify({
+    app: 'StardustChat',
+    title,
+    exportedAt: new Date().toISOString(),
+    usage: sessionUsage(messages),
+    messages,
+  }, null, 2);
+}
+
+/**
+ * safeFileName(text)：把会话标题里的文件系统非法字符换成下划线。
+ * Windows 不允许 \ / : * ? " < > | 出现在文件名里，不换的话下载会失败。
+ * 再截到 40 字，避免标题过长让文件名 unusable；空标题退回 'chat'。
+ */
+const safeFileName = (text: string) => text.replace(/[\\/:*?"<>|]/g, '_').slice(0, 40) || 'chat';
+
+/**
+ * downloadText(filename, content, mime)：纯前端下载，不需要服务端接口。
+ * 步骤：字符串 → Blob（内存里的文件）→ createObjectURL 生成临时地址 →
+ * 造一个隐藏的 <a download> 点一下 → 立刻 revokeObjectURL 释放内存。
+ * 全程只用浏览器 API，所以这一步归 v3 产品化、不碰 /api/*。
+ */
+function downloadText(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 /**
  * Home()：整个页面组件。Next.js 会把 app/page.tsx 的默认导出渲染成首页 "/"。
@@ -237,6 +412,21 @@ export default function Home() {
 
   /** 只要还在提交或输出中，就禁用发送、新建、切换、删除，避免消息写错会话 */
   const busy = status === 'submitted' || status === 'streaming';
+
+  /**
+   * tooLong（v3 ③）：输入是否超过软上限。
+   * 直接由 input 算出来，不需要 useState —— 派生值永远和输入框一致，
+   * 不会出现「状态忘了同步」的 bug。它同时控制字数提示和发送按钮。
+   */
+  const tooLong = input.length > MAX_INPUT_CHARS;
+
+  /**
+   * sessionTotal（v3 ④）：整个会话的累计用量。
+   * useMemo 让「消息没变」时复用上次结果；messages 每个字都在变（流式输出），
+   * 所以依赖数组写 [messages]。消费它的地方只有侧栏那一小块，
+   * 不是新建的全局状态，符合「别往 Home() 堆耦合 useChat 的状态」这条纪律。
+   */
+  const sessionTotal = useMemo(() => sessionUsage(messages), [messages]);
 
   /**
    * 副作用 ②：挂载时从 localStorage 恢复「会话列表 + 当前会话的消息」。
@@ -364,7 +554,9 @@ export default function Home() {
   /**
    * submit(e)：点「发送」或按回车时触发。
    * e.preventDefault() 阻止表单默认的整页刷新（否则单页应用会重载）。
-   * 守卫：空内容、正在生成、还没选中会话，都直接返回。
+   * 守卫：空内容、超过 MAX_INPUT_CHARS、正在生成、还没选中会话，都直接返回。
+   *      超长这条是 v3 ③ 加的第二道防线：界面上按钮已禁用，但用户仍可能
+   *      按回车提交表单，所以函数里必须再挡一次，且不清空输入（留着让用户删减）。
    * 然后记开始时间、重置上一轮的首字延迟、把消息交给 useChat，清空输入框。
    * body 里要带三个「当前选中的值」：model（厂商）、preset（角色）、mode（模式），
    * 它们会原样进 POST /api/chat 的请求体；不传服务端就收不到。
@@ -373,7 +565,7 @@ export default function Home() {
   function submit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     const text = input.trim();
-    if (!text || busy || !activeId) return;
+    if (!text || tooLong || busy || !activeId) return;
     clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
     startedAtRef.current = performance.now();
     setTtft(null);
@@ -430,7 +622,27 @@ export default function Home() {
     }
   }
 
-
+  /**
+   * exportSession(format)：点侧栏「导出 .md / .json」时触发（v3 产品化第 ④ 步）。
+   *
+   * 只做三件事：拼文件名 → 生成内容 → 交给 downloadText() 下载。
+   * 内容来自 useChat 手上的 messages（当前会话），标题从 sessions 里按 activeId 找，
+   * 全部是已有状态，没有为导出新增任何 state —— 这也是它归 v3 而不动服务端的原因。
+   *
+   * 文件名形如 stardust-会话标题-2026-12-09.md：
+   *   带日期是为了同一会话多次导出不会互相覆盖；标题经 safeFileName() 清洗过非法字符。
+   * 正文生成交给顶层的 buildMarkdown() / buildJson() 纯函数，这里不重复实现。
+   */
+  function exportSession(format: 'md' | 'json') {
+    const title = sessionTitle(sessions, activeId);
+    const day = new Date().toISOString().slice(0, 10);   // 取 YYYY-MM-DD，运行时生成
+    const base = `stardust-${safeFileName(title)}-${day}`;
+    if (format === 'md') {
+      downloadText(`${base}.md`, buildMarkdown(title, messages), 'text/markdown;charset=utf-8');
+    } else {
+      downloadText(`${base}.json`, buildJson(title, messages), 'application/json;charset=utf-8');
+    }
+  }
 
   /**
    * switchTo(id)：点左侧某个会话时切换过去。
@@ -499,13 +711,23 @@ export default function Home() {
   }
 
   /**
-   * ── 下面是界面（JSX），分左右两栏 ──────────────────────────
+   * ── 下面是界面（JSX）：窄屏上下排列，宽屏左右两栏 ────────────
    *
-   * <main>   最外层，横向排列（flex），占满整屏高度
-   * <aside>  左栏固定宽度 12rem：
-   *           「＋ 新建会话」按钮 → 会话列表（每项含切换按钮 + 删除 ×）→ 厂商下拉框
-   * <section> 右栏占剩余宽度：
-   *           标题栏（右侧显示首字延迟）→ 可滚动的消息区 → 输入表单
+   * <main>   最外层。flex-col 让窄屏（手机）把侧栏放在顶部、聊天区在下面；
+   *          lg:flex-row 让宽屏恢复左右两栏。h-dvh 是「动态视口高度」，
+   *          比 h-screen 更准：手机地址栏收起时不会多出一截空白。
+   * <aside>  窄屏占满宽度，且整体限高 45vh、超出可滚动，
+   *          避免会话一多就把聊天区挤没；宽屏恢复 w-48 固定侧栏。
+   *          内容：「＋ 新建会话」→ 会话列表 → 角色 / 模型 / 模式三个下拉。
+   * <section> 占剩余宽度与高度；min-h-0 是关键 —— 没有它，里面消息区的
+   *           overflow-y-auto 在 flex 容器里不会生效，长对话会把整页撑长。
+   *
+   * 无障碍（a11y）标注（v3 第 ② 步）：
+   *   role="log" + aria-live="polite"  消息区：新回答到来时读屏软件会播报，
+   *                                   polite 表示不打断用户正在做的事
+   *   role="alert"                    错误提示：出错时立即播报
+   *   aria-label                      输入框、删除会话按钮：给控件取一个名字
+   *   <html lang="zh-CN">             见 layout.tsx：告诉读屏这是简体中文
    *
    * className 里那些短词是 Tailwind CSS 的样式类，例如：
    *   flex = 弹性布局、gap-4 = 间距、rounded = 圆角、
@@ -520,11 +742,11 @@ export default function Home() {
    * （因为 /api/chat 里传了 abortSignal: req.signal）。
    */
   return (
-    <main className="mx-auto flex h-screen max-w-5xl gap-4 p-6">
-      <aside className="flex w-48 shrink-0 flex-col gap-2">
+    <main className="mx-auto flex h-dvh max-w-5xl flex-col gap-4 p-4 sm:p-6 lg:flex-row">
+      <aside className="flex max-h-[45vh] w-full shrink-0 flex-col gap-2 overflow-y-auto lg:max-h-none lg:w-48 lg:overflow-visible">
         <button type="button" onClick={createSession} disabled={busy}
           className="rounded border px-3 py-2 text-sm disabled:opacity-40">＋ 新建会话</button>
-        <div className="flex-1 space-y-1 overflow-y-auto">
+        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
           {sessions.map(s => (
             <div key={s.id}
               className={`flex items-center gap-1 rounded border px-2 py-1 text-sm ${s.id === activeId ? 'bg-zinc-200 dark:bg-zinc-700' : ''}`}>
@@ -535,7 +757,7 @@ export default function Home() {
             </div>
           ))}
         </div>
-               {/* 角色：决定「用哪种身份回答」，只影响之后新发的消息 */}
+          {/* 角色：决定「用哪种身份回答」，只影响之后新发的消息 */}
         <div className="flex flex-col gap-1">
           <label htmlFor="preset-select" className="text-xs text-zinc-500">角色</label>
           <select id="preset-select" value={preset} onChange={e => setPreset(e.target.value)}
@@ -568,16 +790,80 @@ export default function Home() {
           </select>
         </div>
 
+        {/* 本会话统计与导出（v3 产品化第 ④ 步）。
+            放在侧栏底部而不是消息操作栏：它描述的是「整个会话」，
+            不是某一条消息。border-t 只是一条视觉分隔线。 */}
+        <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
+          <div className="text-zinc-500">本会话累计</div>
+          {/* 一轮有账单都没记到（新会话 / 老消息 / 厂商不返回用量）时，
+              显示一句说明而不是刺眼的 0，比留一片空白清楚。 */}
+          {sessionTotal.rounds > 0 ? (
+            <div className="text-zinc-400">
+              {sessionTotal.total} tokens · {sessionTotal.rounds} 轮
+              <span className="opacity-70">（输入 {sessionTotal.input} / 输出 {sessionTotal.output}）</span>
+            </div>
+          ) : (
+            <div className="text-zinc-400 opacity-70">暂无用量记录</div>
+          )}
+          {/* 两个导出按钮：空会话时禁用（导出一份空文件没有意义），
+              生成中也禁用，避免导出到一半的流式消息。 */}
+          <div className="mt-1 flex gap-1">
+            <button type="button" onClick={() => exportSession('md')}
+              disabled={messages.length === 0 || busy}
+              className="flex-1 rounded border px-2 py-1 disabled:opacity-40">导出 .md</button>
+            <button type="button" onClick={() => exportSession('json')}
+              disabled={messages.length === 0 || busy}
+              className="flex-1 rounded border px-2 py-1 disabled:opacity-40">导出 .json</button>
+          </div>
+        </div>
+
       </aside>
 
-      <section className="flex min-w-0 flex-1 flex-col gap-4">
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
         <header className="flex items-center justify-between">
           <h1 className="text-xl font-semibold">StardustChat</h1>
           {ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
         </header>
-        <div ref={listRef} onScroll={handleScroll} className="flex-1 space-y-4 overflow-y-auto rounded border p-4">
-          {messages.length === 0 && <p className="text-sm text-zinc-500">还没有消息，问点什么吧。</p>}
-               {/* 第二个参数 i 是数组下标，用来判断「是不是最后一条」 */}
+        <div ref={listRef} onScroll={handleScroll} role="log" aria-label="对话消息" aria-live="polite" className="min-h-0 flex-1 space-y-4 overflow-y-auto rounded border p-4">
+          {/* 首屏引导（v3 产品化第 ① 步）。
+              messages.length === 0 表示这个会话一条消息都没有，
+              也就是「第一次打开」或「刚点了新建会话」。
+              原来只有一句「还没有消息」，新用户看不出这应用能干什么；
+              现在换成欢迎语 + 几个可点的问题，把 v0~v2 做出来的能力摆出来。 */}
+          {messages.length === 0 && (
+            <div className="mx-auto max-w-xl py-4 text-center sm:py-8">
+              <h2 className="text-lg font-semibold">你好，我是 StardustChat</h2>
+              <p className="mt-2 text-sm text-zinc-500">
+                可以普通聊天、联网查证、检索本地知识库，也能切换角色和模型。
+                点一个示例开始，或者直接在下面输入框里提问。
+              </p>
+
+              {/* 示例问题按钮区。
+                  grid + sm:grid-cols-2：窄屏一列、宽屏两列，
+                  按钮文字较长，两列比挤成一行更好读。
+                  map 遍历的是顶层常量，key 用 item.text（四条文字互不相同）。 */}
+              <div className="mt-6 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {STARTER_PROMPTS.map(item => (
+                  <button
+                    key={item.text}
+                    type="button"
+                    // 只把文字填进输入框，不直接发送，原因有两个：
+                    //   ① 用户还能改问题、还能先选角色 / 模式，比「点一下就发出去」友好；
+                    //   ② 不调用 sendMessage，就不会和 useChat 的 messages / status
+                    //      产生新的耦合，后期做多模型圆桌时这一块不用跟着改。
+                    onClick={() => setInput(item.text)}
+                    // 生成过程中禁用，避免点到一半把输入框内容改掉
+                    disabled={busy}
+                    className="rounded border px-3 py-2 text-left text-sm hover:bg-zinc-50 disabled:opacity-40 dark:hover:bg-zinc-800"
+                  >
+                    <span className="block text-xs text-zinc-400">{item.label}</span>
+                    <span className="mt-1 block">{item.text}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {/* 第二个参数 i 是数组下标，用来判断「是不是最后一条」 */}
           {messages.map((message, i) => (
 
             <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
@@ -585,7 +871,7 @@ export default function Home() {
               {message.role === 'assistant' ? (
                 /* 助手：走 Markdown 渲染 —— 标题、列表、表格、代码块都会变成真正的样式，
                    代码块右上角还会浮现「复制」按钮（在 components/markdown.tsx 里实现） */
-                               <div className="inline-block max-w-[85%] rounded border border-zinc-200 px-3 py-2 text-left dark:border-zinc-700">
+                  <div className="inline-block max-w-[85%] rounded border border-zinc-200 px-3 py-2 text-left dark:border-zinc-700">
                   {/* 工具卡片放在回答上方：先看到搜索过程，再看到基于结果生成的回答 */}
                   <ToolCards parts={message.parts} />
 
@@ -672,8 +958,8 @@ export default function Home() {
 
             </div>
           ))}
-                    {error && (
-            <div className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
+          {error && (
+            <div role="alert" className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
               <p className="whitespace-pre-wrap">{errorText(error)}</p>
               <div className="mt-2 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={retry} disabled={busy}
@@ -688,15 +974,37 @@ export default function Home() {
           )}
 
         </div>
-        <form onSubmit={submit} className="flex gap-2">
-          <input value={input} onChange={e => setInput(e.target.value)} placeholder="输入消息…"
-            className="flex-1 rounded border px-3 py-2 text-sm" />
-          {busy ? (
-            <button type="button" onClick={() => stop()} className="rounded border px-4 py-2 text-sm">停止</button>
-          ) : (
-            <button type="submit" disabled={!input.trim()}
-              className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black">发送</button>
-          )}
+        {/* 输入框（v3 ③）：外层改成纵向排列，第一行是原来的「输入框 + 按钮」，
+            第二行是字数提示。这样提示不会把发送按钮挤到下一行。 */}
+        <form onSubmit={submit} className="flex flex-col gap-1">
+          <div className="flex gap-2">
+            {/* aria-label 给读屏软件一个控件名：placeholder 在部分读屏里不会被当成名字。
+                min-w-0 防止窄屏时 input 把「发送」按钮挤出屏幕。
+                刻意不加 maxLength：粘贴一大段文本时浏览器会静默砍掉后半段，
+                用户不知道内容丢了。改用「完整保留 + 字数提示 + 超限禁用」，
+                也就是粘贴边界的处理方式。 */}
+            <input value={input} onChange={e => setInput(e.target.value)} placeholder="输入消息…"
+              aria-label="输入消息"
+              className="min-w-0 flex-1 rounded border px-3 py-2 text-sm" />
+            {busy ? (
+              <button type="button" onClick={() => stop()} className="rounded border px-4 py-2 text-sm">停止</button>
+            ) : (
+              // 禁用条件除了「空内容」再加「超长」，和 submit() 里的守卫一致
+              <button type="submit" disabled={!input.trim() || tooLong}
+                className="rounded bg-black px-4 py-2 text-sm text-white disabled:opacity-40 dark:bg-white dark:text-black">发送</button>
+            )}
+          </div>
+          {/* 字数提示：平时只显示「已输入 / 上限」，数字变化太频繁，
+              所以整行不加 aria-live，否则读屏会随每次敲键逐字播报。 */}
+          <div className="flex items-center justify-between px-1 text-xs text-zinc-400">
+            <span>{input.length} / {MAX_INPUT_CHARS}</span>
+            {/* 只在超限时出现的说明，文字固定；role="status" 让读屏平静地播报一次 */}
+            {tooLong && (
+              <span role="status" className="text-red-600 dark:text-red-400">
+                内容太长，请删减后再发送
+              </span>
+            )}
+          </div>
         </form>
       </section>
     </main>
