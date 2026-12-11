@@ -36,7 +36,7 @@ import { createAnthropic } from '@ai-sdk/anthropic';
 import { createGoogleGenerativeAI } from '@ai-sdk/google';
 import { createDeepSeek } from '@ai-sdk/deepseek';
 // @ai-sdk/openai-compatible 是「万能适配器」：只要某家厂商提供
-// OpenAI 兼容接口（通义千问 / GLM / Kimi / 本地 Ollama 等），
+// OpenAI 兼容接口（硅基流动 / 通义千问 / GLM / Kimi / 本地 Ollama 等），
 // 改一个 baseURL 就能接，不必为每家单独装一个包。
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 
@@ -78,7 +78,9 @@ export const MODELS: ModelEntry[] = [
   { id: 'anthropic', label: 'Anthropic', envKey: 'ANTHROPIC_API_KEY',             model: 'claude-sonnet-4-5' },
   { id: 'google',    label: 'Google',    envKey: 'GOOGLE_GENERATIVE_AI_API_KEY',  model: 'gemini-2.5-flash' },
   { id: 'deepseek',  label: 'DeepSeek',  envKey: 'DEEPSEEK_API_KEY',              model: 'deepseek-chat' },
-  { id: 'compat',    label: '兼容端点',   envKey: 'COMPAT_API_KEY',                model: 'qwen-plus' },
+  // 兼容端点的 model 名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
+  // 现在配的是硅基流动，用「厂商/模型」格式；若换回百炼要改成 qwen-plus。
+  { id: 'compat',    label: '兼容端点',   envKey: 'COMPAT_API_KEY',                model: 'Qwen/Qwen3.8-27B' },
 ];
 
 /**
