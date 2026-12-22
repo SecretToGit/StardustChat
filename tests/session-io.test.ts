@@ -16,6 +16,12 @@ import {
   buildAnchors,
   anchorDomId,
   parseResponseMeta,
+  apiPathOf,
+  cleanTimeline,
+  appendEvent,
+  eventLine,
+  MAX_EVENTS,
+  type TimelineEvent,
   type SessionConfig,
   MAX_ANCHORS,
   ANCHOR_LABEL_CHARS,
@@ -219,7 +225,7 @@ test('完整响应头按白名单读出，时间戳与状态码用传入值', ()
   });
   assert.deepEqual(parseResponseMeta(res, 1000), {
     at: 1000, status: 200, kept: 3, dropped: 2, pinned: 1, ragHits: 4,
-    rateRemaining: 7, evidenceId: 'ev-123', fallbackFrom: 'deepseek',
+    rateRemaining: 7, evidenceId: 'ev-123', fallbackFrom: 'deepseek', api: '',
   });
 });
 
@@ -239,4 +245,59 @@ test('头缺失 / 坏值一律回退 -1，界面据此显示破折号而不是 0
 test('字符串头限长 80，异常长的头不会占满界面', () => {
   const res = new Response(null, { headers: { 'X-Evidence-Id': 'x'.repeat(200) } });
   assert.equal(parseResponseMeta(res, 3).evidenceId.length, 80);
+});
+
+// ── 事件时间线 ──────────────────────────────────────────────
+
+/** 造一条完整事件，字段可覆盖，方便下面各例只改关心的那几个 */
+const ev = (over: Partial<TimelineEvent> = {}): TimelineEvent => ({
+  at: 1000, status: 200, kept: 3, dropped: 1, pinned: 0, ragHits: 2,
+  rateRemaining: 8, evidenceId: 'ev-1', fallbackFrom: '', api: '/api/chat', ...over,
+});
+
+test('apiPathOf 取请求路径，能去掉查询串、认 URL 对象', () => {
+  assert.equal(apiPathOf('/api/chat?x=1'), '/api/chat');
+  assert.equal(apiPathOf('/api/roundtable'), '/api/roundtable');
+  assert.equal(apiPathOf(new URL('https://example.com/api/chat')), '/api/chat');
+  assert.equal(apiPathOf({ url: 'https://example.com/api/chat' }), '');
+});
+
+test('cleanTimeline 白名单清洗坏条目、按时间排序并只留最近 20 条', () => {
+  assert.deepEqual(cleanTimeline('不是数组'), []);
+  const out = cleanTimeline([
+    { at: 3000, status: 200, kept: '坏的', api: 'https://外域' },
+    null, '字符串', { at: '不是数字', status: 200 },
+    ev({ at: 1000 }), ev({ at: 2000, api: '/api/roundtable' }),
+  ]);
+  assert.equal(out.length, 3);
+  assert.deepEqual(out.map(e => e.at), [1000, 2000, 3000]);
+  assert.equal(out[2].kept, -1);       // 坏字段回退 -1，不会显示 NaN
+  assert.equal(out[2].api, '');        // 外域地址不接受
+  assert.equal(out[1].api, '/api/roundtable');
+  const many = Array.from({ length: MAX_EVENTS + 5 }, (_, i) => ev({ at: i }));
+  assert.equal(cleanTimeline(many).length, MAX_EVENTS);
+});
+
+test('appendEvent 追加但只留最近 20 条，且不改原数组', () => {
+  const list = [ev({ at: 1 })];
+  const next = appendEvent(list, ev({ at: 2 }));
+  assert.equal(list.length, 1);
+  assert.deepEqual(next.map(e => e.at), [1, 2]);
+  const full = Array.from({ length: MAX_EVENTS }, (_, i) => ev({ at: i }));
+  const rolled = appendEvent(full, ev({ at: 999 }));
+  assert.equal(rolled.length, MAX_EVENTS);
+  assert.equal(rolled[0].at, 1);       // 丢的是最旧的第 0 条
+  assert.equal(rolled[MAX_EVENTS - 1].at, 999);
+});
+
+test('eventLine 只写服务端明确给的数字，缺失项显示破折号', () => {
+  assert.equal(
+    eventLine(ev()),
+    '/api/chat 200 · 发 3 / 丢 1 · 钉 0 · RAG 2 · 限流余 8 · 证据 ev-1',
+  );
+  const blank = ev({ kept: -1, ragHits: -1, rateRemaining: -1, evidenceId: '', fallbackFrom: 'deepseek', api: '' });
+  assert.equal(
+    eventLine(blank),
+    '未知接口 200 · 发 — / 丢 1 · 钉 0 · RAG — · 限流余 — · 降级自 deepseek',
+  );
 });

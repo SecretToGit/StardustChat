@@ -118,7 +118,8 @@ import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from
 // 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
 import {
   parseSessionImport, cleanSessionConfig, cleanDraft, buildAnchors, anchorDomId,
-  parseResponseMeta, type SessionConfig, type RequestMeta,
+  parseResponseMeta, apiPathOf, cleanTimeline, appendEvent, eventLine,
+  MAX_EVENTS, type SessionConfig, type RequestMeta, type TimelineEvent,
 } from '@/lib/session-io';
 // 「发送前一眼」：不展开的一行总览，纯展示组件，零状态、零请求。
 // 放在上下文预算明细上方：先扫一眼关键数字，想看丢弃了哪几条再点开明细。
@@ -244,6 +245,8 @@ const ACTIVE_KEY = 'stardust-chat:active';    // 存「当前会话的 id」这�
 const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 /** 每个会话「还没发出去的输入框文字」单独一个键，切会话/刷新/误关标签后能找回来 */
 const draftKey = (id: string) => `stardust-chat:draft:${id}`;
+/** 排障用的事件时间线：整个应用共用一份，只存最近 MAX_EVENTS 条统计摘要（无正文、无 key） */
+const EVENTS_KEY = 'stardust-chat:events';
 /** 生成一个短随机 id：Math.random 转 36 进制后取一小段，够本地使用 */
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
@@ -258,21 +261,33 @@ function freshSession(title = '新会话'): ChatSession {
 }
 
 /**
- * makeMetaFetch(setMeta)：包装浏览器原生 fetch，顺手记下这轮响应的头。
+ * makeMetaFetch(onResponse)：包装浏览器原生 fetch，顺手记下这轮响应的头。
  *
  * 【为什么不新增请求】这只是把 useChat 本来就发出去的那个请求接一下，
  * 拿到 Response 后读几个头再原样返回，SDK 收不到任何差别，也不会多一次网络往返。
  * 默认 transport 内部就是调 fetch；我们传自己的版本覆盖它，其余行为一字不改。
+ * 查过 SDK 源码，它就是这样调的：fetch(api, { method, headers, body, ... })。
  *
  * 【为什么抽成顶层工厂】transport 用 useMemo([]) 只创建一次，
  * 把副作用（setState）留在事件回调里、不出现在渲染路径上，
  * 既满足 react-hooks/purity，也不会因为依赖变化把 transport 重建、打断流式输出。
- * setMeta 是 useState 的 setter，React 保证它引用稳定，可以安全地传进来。
+ * onResponse 里只用到稳定的 setState setter 和顶层纯函数，闭包不会过期。
+ *
+ * 一轮响应会同时喂给两处：lastMeta（「发送前一眼」的「上次」）
+ * 和 events（事件时间线）。apiPathOf 记下改道 /api/roundtable 的情况，
+ * 那条记录没有 X- 头时才能解释得通。
  */
-function makeMetaFetch(setMeta: (meta: RequestMeta) => void) {
+/**
+ * formatEventTime(at)：把毫秒时间戳转成本地时间文字，给事件时间线显示。
+ * 抽成顶层函数是为了不在 JSX 渲染路径里直接 new Date，
+ * 规避 react-hooks/purity（之前 performance.now 也这么处理过）。
+ */
+const formatEventTime = (at: number) => new Date(at).toLocaleTimeString();
+
+function makeMetaFetch(onResponse: (meta: TimelineEvent) => void) {
   return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const response = await globalThis.fetch(input, init);
-    setMeta(parseResponseMeta(response));
+    onResponse(parseResponseMeta(response, Date.now(), apiPathOf(input)));
     return response;
   };
 }
@@ -620,6 +635,9 @@ export default function Home() {
   // 只在「发送前一眼」和事件时间线里展示，不参与发送逻辑，也不写进请求体。
   // null = 这次打开页面还没发过请求，界面要显示「上次：—」而不是编个 0。
   const [lastMeta, setLastMeta] = useState<RequestMeta | null>(null);
+  // 事件时间线：最近若干次请求的响应头摘要，刷新后仍在，供排障时回看。
+  // 由 ① 恢复 effect 从 localStorage 读回并清洗；写入由下面的副作用 ③-c 负责。
+  const [events, setEvents] = useState<TimelineEvent[]>([]);
 
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
@@ -679,7 +697,13 @@ export default function Home() {
   const transport = useMemo(
     () => new DefaultChatTransport<ChatUIMessage>({
       api: '/api/chat',
-      fetch: makeMetaFetch(setLastMeta),
+      // 一轮响应同时喂两处：lastMeta 给「发送前一眼」，events 追加到排障时间线。
+      // 内联写法让 useMemo([]) 的闭包里只出现稳定 setter 与顶层纯函数，
+      // 不会因为依赖变化重建 transport、打断正在进行的流式输出。
+      fetch: makeMetaFetch(meta => {
+        setLastMeta(meta);
+        setEvents(prev => appendEvent(prev, meta));
+      }),
       prepareSendMessagesRequest: ({ body, messages, id, trigger, messageId }) => {
         const b = (body ?? {}) as Record<string, unknown>;
         // 还原 SDK 默认会带的四个字段，保证普通聊天路径一字不差
@@ -792,6 +816,10 @@ export default function Home() {
     if (restoredRef.current) return;
     restoredRef.current = true;
     queueMicrotask(() => {
+      // 事件时间线单独 try：它只是排障记录，坏数据绝不能拖垮会话/消息的恢复。
+      // cleanTimeline 会白名单清洗、按时间排序、截最近 MAX_EVENTS 条。
+      try { setEvents(cleanTimeline(JSON.parse(localStorage.getItem(EVENTS_KEY) ?? '[]'))); }
+      catch { /* 事件记录坏了就当没有 */ }
       try {
         const list = JSON.parse(localStorage.getItem(INDEX_KEY) ?? '[]') as ChatSession[];
         if (list.length > 0) {
@@ -879,6 +907,19 @@ export default function Home() {
     if (!restoredRef.current || sessions.length === 0) return;
     try { localStorage.setItem(INDEX_KEY, JSON.stringify(sessions)); } catch { /* ignore */ }
   }, [sessions]);
+
+  /**
+   * 副作用 ③-c：事件时间线写回 localStorage。
+   *
+   * 和 ③ 会话索引一样只写存储、不 setState，避免 set-state-in-effect 规则。
+   * 首屏会出现「先写空数组、随后被 ① 恢复出来的数据写回」的极短中间态，
+   * 两者在同一个微任务批次里完成，用户看不到，最终数据一致。
+   * 清空按钮走的是「setEvents([]) → 这里写入空数组」，刷新后不会复活旧事件。
+   */
+  useEffect(() => {
+    if (!restoredRef.current) return;
+    try { localStorage.setItem(EVENTS_KEY, JSON.stringify(events)); } catch { /* ignore */ }
+  }, [events]);
 
   /**
    * 副作用 ③-b：把「当前这套界面配置」写回当前会话。
@@ -1501,6 +1542,37 @@ export default function Home() {
             <div className="text-zinc-400 opacity-70">读取中…</div>
           )}
         </div>
+
+        {/* 事件时间线：排障用，折叠展示最近若干次请求的响应头摘要。
+            用原生 <details> 折叠（零新增 state），倒序显示让最新一条在最上面。
+            每条只有时间、接口、状态码与统计数字，不含对话正文与 API key。 */}
+        <details className="mt-1 rounded border px-2 py-1.5 text-xs text-zinc-500">
+          <summary className="cursor-pointer">事件时间线 · 最近 {events.length} 条</summary>
+          <div className="mt-2 flex max-h-40 flex-col gap-1 overflow-y-auto">
+            {events.length === 0 ? (
+              <div className="text-zinc-400">还没有请求记录</div>
+            ) : (
+              // [...events].reverse() 复制一份再倒序：不改 state 本身，
+              // 也保证 appendEvent 维护的「时间升序」不被界面显示顺序污染。
+              [...events].reverse().map((e, i) => (
+                <div key={`${e.at}-${i}`} className="border-b pb-1 last:border-0">
+                  <div className="text-zinc-400">{formatEventTime(e.at)}</div>
+                  <div className="break-words">{eventLine(e)}</div>
+                </div>
+              ))
+            )}
+          </div>
+          {events.length > 0 && (
+            <button type="button" onClick={() => setEvents([])}
+              className="mt-2 rounded border px-2 py-0.5 hover:text-zinc-600 dark:hover:text-zinc-200">
+              清空记录
+            </button>
+          )}
+          <p className="mt-2 leading-relaxed text-zinc-400 opacity-80">
+            只记响应头里的统计，最多 {MAX_EVENTS} 条，刷新后仍在；不含对话正文与 API key。
+            圆桌接口不写裁剪头，那几项显示破折号属正常改道，不是出错。
+          </p>
+        </details>
 
       </aside>
 

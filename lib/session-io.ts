@@ -305,16 +305,17 @@ function headerText(headers: Headers, name: string, limit = 80): string {
 }
 
 /**
- * parseResponseMeta(response, now)：把一次响应洗成 RequestMeta。
+ * parseResponseMeta(response, now, api)：把一次响应洗成 TimelineEvent。
  *
  * 【为什么还要清洗服务端自己的头】响应头由我们的 /api/chat 写，本该可信，
  * 但中间可能有代理、Service Worker、或将来换成别的后端；按不可信数据对待，
  * 界面就不用自己判空、也不会显示 NaN。
  *
+ * api 由 fetch 包装从请求地址里取：/api/chat 还是 /api/roundtable 一目了然。
  * now 允许测试传固定值，默认 Date.now()；只在事件回调里调用，不在渲染期，
  * 所以不会触发 react-hooks/purity 规则。
  */
-export function parseResponseMeta(response: Response, now = Date.now()): RequestMeta {
+export function parseResponseMeta(response: Response, now = Date.now(), api = ''): TimelineEvent {
   const h = response.headers;
   return {
     at: now,
@@ -326,5 +327,108 @@ export function parseResponseMeta(response: Response, now = Date.now()): Request
     rateRemaining: headerInt(h, META_HEADERS.rateRemaining),
     evidenceId: headerText(h, META_HEADERS.evidenceId),
     fallbackFrom: headerText(h, META_HEADERS.fallbackFrom),
+    api: cleanApi(api),
   };
+}
+
+// ── 事件时间线（排障用）─────────────────────────────────────
+
+/**
+ * TimelineEvent：一条「刚才那次请求发生了什么」的记录，比 RequestMeta 多一个 api。
+ * api 用来区分 /api/chat 和 /api/roundtable：圆桌接口不写上面那些 X- 头，
+ * 时间线里一眼能看出「这条没有裁剪数据」是正常改道，不是服务端坏了。
+ */
+export type TimelineEvent = RequestMeta & { api: string };
+
+/** 最多留最近 20 条：排障够用，又不会让 localStorage 无限长大 */
+export const MAX_EVENTS = 20;
+
+/**
+ * apiPathOf(input)：从 fetch 的第一个参数里取出请求路径。
+ * 查过 AI SDK 源码：HttpChatTransport 调 fetch(api, init)，api 是字符串
+ * （'/api/chat' 或改道后的 '/api/roundtable'），所以主分支就是字符串。
+ * 顺手去掉查询串；万一将来传 URL 对象也能取 pathname；其它形状回退空串，
+ * 由 cleanApi 再兜一层，界面最多显示「未知接口」，不会崩。
+ */
+export function apiPathOf(input: unknown): string {
+  if (typeof input === 'string') return input.split('?')[0];
+  if (input instanceof URL) return input.pathname;
+  return '';
+}
+
+/** cleanApi：只接受以 / 开头的短路径，其它（整条 URL、外域地址）一律回退空串 */
+function cleanApi(raw: unknown): string {
+  if (typeof raw !== 'string' || !raw.startsWith('/')) return '';
+  return raw.slice(0, 80);
+}
+
+/** numOrMinus：把任意值收成非负整数，坏值回退 -1（界面显示破折号） */
+function numOrMinus(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : -1;
+}
+
+/**
+ * cleanTimeline(raw)：把 localStorage 里的事件数组洗成可信列表。
+ *
+ * 【为什么要清洗】localStorage 能被手动改，也可能残留旧版本格式；
+ * 事件要直接进 React 渲染，字段类型不对就会白屏或显示 NaN。
+ * 只保留白名单字段、丢掉坏条目、按时间升序排好、截最近 MAX_EVENTS 条。
+ */
+export function cleanTimeline(raw: unknown): TimelineEvent[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TimelineEvent[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const e = item as Record<string, unknown>;
+    if (typeof e.at !== 'number' || !Number.isFinite(e.at)) continue;
+    if (typeof e.status !== 'number' || !Number.isInteger(e.status)) continue;
+    out.push({
+      at: e.at,
+      status: e.status,
+      kept: numOrMinus(e.kept),
+      dropped: numOrMinus(e.dropped),
+      pinned: numOrMinus(e.pinned),
+      ragHits: numOrMinus(e.ragHits),
+      rateRemaining: numOrMinus(e.rateRemaining),
+      evidenceId: limitedString(e.evidenceId, 80) ?? '',
+      fallbackFrom: limitedString(e.fallbackFrom, 80) ?? '',
+      api: cleanApi(e.api),
+    });
+  }
+  out.sort((a, b) => a.at - b.at);
+  return out.slice(-MAX_EVENTS);
+}
+
+/**
+ * appendEvent(list, event)：追加一条并只保留最近 MAX_EVENTS 条。
+ * slice(-N) 取末尾 N 项：事件本来就按时间追加，等价于「丢最旧的」。
+ * 返回新数组而不是改原数组，配合 setEvents(prev => ...) 的函数式更新。
+ */
+export function appendEvent(list: TimelineEvent[], event: TimelineEvent): TimelineEvent[] {
+  return [...list, event].slice(-MAX_EVENTS);
+}
+
+/** 把 -1 显示成破折号，其余原样转成字符串 */
+function showNum(n: number): string {
+  return n < 0 ? '—' : String(n);
+}
+
+/**
+ * eventLine(e)：把一条事件压成侧栏里的一行中文，纯函数便于单测。
+ *
+ * 只写「服务端明确告诉我们的」东西：状态码、真实发出/丢弃条数、钉住、
+ * RAG 命中、限流剩余、证据 id、降级来源。没有的头显示破折号，不猜、不编。
+ * 时间由组件单独格式化（本地时区），让这个函数保持完全确定、可测。
+ */
+export function eventLine(e: TimelineEvent): string {
+  const bits = [
+    `${e.api || '未知接口'} ${e.status}`,
+    `发 ${showNum(e.kept)} / 丢 ${showNum(e.dropped)}`,
+    `钉 ${showNum(e.pinned)}`,
+    `RAG ${showNum(e.ragHits)}`,
+    `限流余 ${showNum(e.rateRemaining)}`,
+  ];
+  if (e.evidenceId) bits.push(`证据 ${e.evidenceId}`);
+  if (e.fallbackFrom) bits.push(`降级自 ${e.fallbackFrom}`);
+  return bits.join(' · ');
 }
