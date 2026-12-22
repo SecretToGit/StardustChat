@@ -15,6 +15,7 @@ import {
   cleanDraft,
   buildAnchors,
   anchorDomId,
+  parseResponseMeta,
   type SessionConfig,
   MAX_ANCHORS,
   ANCHOR_LABEL_CHARS,
@@ -203,4 +204,39 @@ test('最多 100 项目录，长对话不会渲染一整屏按钮', () => {
   const out = buildAnchors(many);
   assert.equal(out.length, MAX_ANCHORS);
   assert.equal(out[MAX_ANCHORS - 1].id, anchorDomId(MAX_ANCHORS - 1));
+});
+
+// ── parseResponseMeta：响应头白名单摘要 ──────────────────────
+
+test('完整响应头按白名单读出，时间戳与状态码用传入值', () => {
+  const res = new Response(null, {
+    status: 200,
+    headers: {
+      'X-Context-Kept': '3', 'X-Context-Dropped': '2', 'X-Context-Pinned': '1',
+      'X-Rag-Hits': '4', 'X-RateLimit-Remaining': '7',
+      'X-Evidence-Id': 'ev-123', 'X-Fallback-From': 'deepseek',
+    },
+  });
+  assert.deepEqual(parseResponseMeta(res, 1000), {
+    at: 1000, status: 200, kept: 3, dropped: 2, pinned: 1, ragHits: 4,
+    rateRemaining: 7, evidenceId: 'ev-123', fallbackFrom: 'deepseek',
+  });
+});
+
+test('头缺失 / 坏值一律回退 -1，界面据此显示破折号而不是 0 或 NaN', () => {
+  const empty = parseResponseMeta(new Response(null, { status: 429 }), 1);
+  assert.equal(empty.status, 429);
+  assert.equal(empty.rateRemaining, -1);
+  assert.equal(empty.ragHits, -1);
+  assert.equal(empty.evidenceId, '');
+  const bad = parseResponseMeta(new Response(null, {
+    // HTTP 头值只能是 Latin-1 字符，故意写 ASCII 的非数字串来测坏值
+    headers: { 'X-Rag-Hits': 'many', 'X-RateLimit-Remaining': '-3', 'X-Context-Kept': '1.5' },
+  }), 2);
+  assert.deepEqual([bad.ragHits, bad.rateRemaining, bad.kept], [-1, -1, -1]);
+});
+
+test('字符串头限长 80，异常长的头不会占满界面', () => {
+  const res = new Response(null, { headers: { 'X-Evidence-Id': 'x'.repeat(200) } });
+  assert.equal(parseResponseMeta(res, 3).evidenceId.length, 80);
 });

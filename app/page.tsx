@@ -118,8 +118,11 @@ import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from
 // 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
 import {
   parseSessionImport, cleanSessionConfig, cleanDraft, buildAnchors, anchorDomId,
-  type SessionConfig,
+  parseResponseMeta, type SessionConfig, type RequestMeta,
 } from '@/lib/session-io';
+// 「发送前一眼」：不展开的一行总览，纯展示组件，零状态、零请求。
+// 放在上下文预算明细上方：先扫一眼关键数字，想看丢弃了哪几条再点开明细。
+import { SendGlance } from '@/components/send-glance';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -252,6 +255,26 @@ const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
  */
 function freshSession(title = '新会话'): ChatSession {
   return { id: newId(), title, updatedAt: Date.now() };
+}
+
+/**
+ * makeMetaFetch(setMeta)：包装浏览器原生 fetch，顺手记下这轮响应的头。
+ *
+ * 【为什么不新增请求】这只是把 useChat 本来就发出去的那个请求接一下，
+ * 拿到 Response 后读几个头再原样返回，SDK 收不到任何差别，也不会多一次网络往返。
+ * 默认 transport 内部就是调 fetch；我们传自己的版本覆盖它，其余行为一字不改。
+ *
+ * 【为什么抽成顶层工厂】transport 用 useMemo([]) 只创建一次，
+ * 把副作用（setState）留在事件回调里、不出现在渲染路径上，
+ * 既满足 react-hooks/purity，也不会因为依赖变化把 transport 重建、打断流式输出。
+ * setMeta 是 useState 的 setter，React 保证它引用稳定，可以安全地传进来。
+ */
+function makeMetaFetch(setMeta: (meta: RequestMeta) => void) {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const response = await globalThis.fetch(input, init);
+    setMeta(parseResponseMeta(response));
+    return response;
+  };
 }
 
 /**
@@ -593,6 +616,10 @@ export default function Home() {
   // 导入结果的一句话提示（成功 / 失败原因）。这是本功能唯一新增的 state：
   // 文件读完了总得告诉用户成没成，不能只写 console；3 秒后自动清空。
   const [importHint, setImportHint] = useState('');
+  // 上一次请求从响应头读回来的统计（限流剩余、RAG 命中、裁剪条数……）。
+  // 只在「发送前一眼」和事件时间线里展示，不参与发送逻辑，也不写进请求体。
+  // null = 这次打开页面还没发过请求，界面要显示「上次：—」而不是编个 0。
+  const [lastMeta, setLastMeta] = useState<RequestMeta | null>(null);
 
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
@@ -644,10 +671,15 @@ export default function Home() {
    * 另一个容易漏的点：一旦提供了这个函数，SDK 就**不再**自动往 body 里
    * 放 messages / id / trigger / messageId，必须自己补齐，
    * 否则服务端收到空 messages 会回 400。下面 base 就是补齐后的结果。
+   *
+   * fetch 这一项是本功能加的「响应头旁路」：makeMetaFetch 包一层原生 fetch，
+   * 只多读几个白名单头，不新建请求、不改请求体（详见 makeMetaFetch 注释）。
+   * 读回来的 lastMeta 供「发送前一眼」显示上一轮的限流剩余与 RAG 命中。
    */
   const transport = useMemo(
     () => new DefaultChatTransport<ChatUIMessage>({
       api: '/api/chat',
+      fetch: makeMetaFetch(setLastMeta),
       prepareSendMessagesRequest: ({ body, messages, id, trigger, messageId }) => {
         const b = (body ?? {}) as Record<string, unknown>;
         // 还原 SDK 默认会带的四个字段，保证普通聊天路径一字不差
@@ -1727,6 +1759,11 @@ export default function Home() {
               disabled 的条件与 submit() 里改道 /api/roundtable 的条件完全相同：
               真的会走圆桌时才隐藏预演，避免显示一份用不上的预算表。
               它没有新增任何 state，也不参与发送流程。 */}
+          {/* 发送前一眼：一行总览，所有数字都在本地算或从上次响应头读，不新增请求。
+              disabled 条件与 submit() 里改道 /api/roundtable 的条件完全相同：
+              真的会走圆桌时显示「不适用」，而不是给一份用不上的裁剪数字。 */}
+          <SendGlance messages={messages} draft={input} sessionTokens={sessionTotal.total}
+            lastMeta={lastMeta} disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
           <ContextPreview messages={messages} draft={input}
             disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
           <div className="flex gap-2">

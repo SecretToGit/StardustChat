@@ -256,3 +256,75 @@ export function buildAnchors<M>(messages: readonly UIMessage<M>[]): Anchor[] {
   }
   return out;
 }
+
+// ── 上一轮请求的响应头摘要 ─────────────────────────────────
+
+/**
+ * RequestMeta：一轮请求结束后，从响应头里读回来的几个数字/短字符串。
+ *
+ * 【为什么只存这些】它们全是「可观测的统计」，不含对话正文、不含 API key，
+ * 存进 state 或 localStorage 都安全。界面拿来做「发送前一眼」和事件时间线。
+ * rateRemaining 用 -1 表示「响应里没有这个头」（比如圆桌接口、429 拦截），
+ * 界面据此显示「—」而不是骗人的 0。
+ */
+export type RequestMeta = {
+  at: number;             // 收到响应的时刻（毫秒时间戳）
+  status: number;         // HTTP 状态码
+  kept: number;           // X-Context-Kept：实际发出去几条历史
+  dropped: number;        // X-Context-Dropped：被裁掉几条
+  pinned: number;         // X-Context-Pinned：生效的钉住条数
+  ragHits: number;        // X-Rag-Hits：本地知识库命中几个块
+  rateRemaining: number;  // X-RateLimit-Remaining：限流窗口还剩几次，-1 = 没有这个头
+  evidenceId: string;     // X-Evidence-Id：证据账本条目 id
+  fallbackFrom: string;   // X-Fallback-From：自动降级前的厂商代号
+};
+
+/** 响应头里允许读的白名单；其它头一律不看，避免把无关信息带进界面 */
+const META_HEADERS = {
+  kept: 'X-Context-Kept',
+  dropped: 'X-Context-Dropped',
+  pinned: 'X-Context-Pinned',
+  ragHits: 'X-Rag-Hits',
+  rateRemaining: 'X-RateLimit-Remaining',
+  evidenceId: 'X-Evidence-Id',
+  fallbackFrom: 'X-Fallback-From',
+} as const;
+
+/** headerInt：读一个非负整数头，缺失 / 不是数字 / 负数一律返回 fallback */
+function headerInt(headers: Headers, name: string, fallback = -1): number {
+  const raw = headers.get(name);
+  if (raw === null) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return fallback;
+  return n;
+}
+
+/** headerText：读一个限长短字符串头，防止异常长的头占满界面 */
+function headerText(headers: Headers, name: string, limit = 80): string {
+  return (headers.get(name) ?? '').slice(0, limit);
+}
+
+/**
+ * parseResponseMeta(response, now)：把一次响应洗成 RequestMeta。
+ *
+ * 【为什么还要清洗服务端自己的头】响应头由我们的 /api/chat 写，本该可信，
+ * 但中间可能有代理、Service Worker、或将来换成别的后端；按不可信数据对待，
+ * 界面就不用自己判空、也不会显示 NaN。
+ *
+ * now 允许测试传固定值，默认 Date.now()；只在事件回调里调用，不在渲染期，
+ * 所以不会触发 react-hooks/purity 规则。
+ */
+export function parseResponseMeta(response: Response, now = Date.now()): RequestMeta {
+  const h = response.headers;
+  return {
+    at: now,
+    status: response.status,
+    kept: headerInt(h, META_HEADERS.kept),
+    dropped: headerInt(h, META_HEADERS.dropped),
+    pinned: headerInt(h, META_HEADERS.pinned),
+    ragHits: headerInt(h, META_HEADERS.ragHits),
+    rateRemaining: headerInt(h, META_HEADERS.rateRemaining),
+    evidenceId: headerText(h, META_HEADERS.evidenceId),
+    fallbackFrom: headerText(h, META_HEADERS.fallbackFrom),
+  };
+}
