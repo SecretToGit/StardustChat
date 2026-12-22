@@ -119,3 +119,61 @@ export function parseSessionImport(text: string): SessionImport | null {
   const title = limitedString(obj.title, MAX_IMPORT_TITLE_CHARS)?.trim() || '导入会话';
   return { title, messages };
 }
+
+// ── 每个会话各自的界面配置 ──────────────────────────────────
+
+/**
+ * SessionConfig：一次会话「当时用的是哪套配置」。
+ * 和 ChatMetadata（挂在**一条消息**上、由服务端回写）不是一回事：
+ * 这个挂在**一个会话**上，纯前端 localStorage，记录用户下拉框选了什么。
+ * 全部是可选字段的清洗目标值，字段都是基础类型，方便 JSON.stringify 比对。
+ */
+export type SessionConfig = {
+  model: string;
+  preset: string;
+  mode: 'chat' | 'research';
+  roundtableOn: boolean;
+  rtModels: string[];
+  rtRounds: 1 | 2;
+  rtMode: 'discuss' | 'pipeline';
+};
+
+/** 参与模型最多几家，和 lib/roundtable.ts 的 MAX_MODELS 保持一致 */
+const MAX_CONFIG_MODELS = 3;
+
+/**
+ * cleanSessionConfig(raw, allowed)：把 localStorage 里的配置洗成可信形状。
+ *
+ * 【为什么要传 allowed】
+ * 配置里的模型代号必须还在 /api/models 返回的清单里：某家 key 删了之后，
+ * 旧配置指向不存在的厂商会让下拉框显示空白、发请求还会触发降级。
+ * 出现过这种「脏」字段时整体返回 null，界面就保持当前配置（老数据兼容），
+ * 而不是拿半份配置去回填出一套四不像。
+ *
+ * 返回 null 不算错误，只表示「这个会话没存过 / 存的配置不可用」。
+ */
+export function cleanSessionConfig(raw: unknown, allowed: string[]): SessionConfig | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const c = raw as Record<string, unknown>;
+  const model = limitedString(c.model, 40);
+  if (!model || !allowed.includes(model)) return null;
+  const preset = limitedString(c.preset, 40);
+  if (preset === null) return null;
+  if (c.mode !== 'chat' && c.mode !== 'research') return null;
+  if (typeof c.roundtableOn !== 'boolean') return null;
+  if (!Array.isArray(c.rtModels)) return null;
+  if (c.rtRounds !== 1 && c.rtRounds !== 2) return null;
+  if (c.rtMode !== 'discuss' && c.rtMode !== 'pipeline') return null;
+  const rtModels = c.rtModels
+    .filter((x): x is string => typeof x === 'string' && allowed.includes(x))
+    .slice(0, MAX_CONFIG_MODELS);
+  return {
+    model,
+    preset,
+    mode: c.mode,
+    roundtableOn: c.roundtableOn,
+    rtModels,
+    rtRounds: c.rtRounds,
+    rtMode: c.rtMode,
+  };
+}

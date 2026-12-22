@@ -10,6 +10,8 @@ import assert from 'node:assert/strict';
 import {
   parseSessionImport,
   cleanMessages,
+  cleanSessionConfig,
+  type SessionConfig,
   MAX_IMPORT_MESSAGES,
   MAX_IMPORT_TEXT_CHARS,
   MAX_IMPORT_TITLE_CHARS,
@@ -104,4 +106,35 @@ test('一条消息最多 50 个片段，数组字段也限长', () => {
   const parts = Array.from({ length: 80 }, (_, i) => ({ type: 'text', text: String(i) }));
   const out = cleanMessages([{ id: 'u', role: 'user', parts }]);
   assert.equal(out[0].parts.length, 50);
+});
+
+// ── cleanSessionConfig：每会话配置白名单 ────────────────────
+
+const allowed = ['deepseek', 'tencent', 'compat'];
+const cfg: SessionConfig = {
+  model: 'deepseek', preset: 'assistant', mode: 'research',
+  roundtableOn: true, rtModels: ['deepseek', 'tencent'], rtRounds: 2, rtMode: 'pipeline',
+};
+
+test('完整配置原样通过', () => {
+  assert.deepEqual(cleanSessionConfig(cfg, allowed), cfg);
+});
+
+test('模型已不在可用清单里时整体返回 null，不用半份配置回填', () => {
+  assert.equal(cleanSessionConfig({ ...cfg, model: '已下线的厂商' }, allowed), null);
+});
+
+test('坏字段 / 缺字段一律返回 null，老会话没有 config 就保持当前配置', () => {
+  assert.equal(cleanSessionConfig(undefined, allowed), null);
+  assert.equal(cleanSessionConfig(null, allowed), null);
+  assert.equal(cleanSessionConfig('不是对象', allowed), null);
+  assert.equal(cleanSessionConfig({ ...cfg, mode: '乱写' }, allowed), null);
+  assert.equal(cleanSessionConfig({ ...cfg, rtRounds: 99 }, allowed), null);
+  assert.equal(cleanSessionConfig({ ...cfg, roundtableOn: 'true' }, allowed), null);
+  assert.equal(cleanSessionConfig({ ...cfg, rtModels: '不是数组' }, allowed), null);
+});
+
+test('参与模型过滤到可用清单并限长，不会留幽灵代号', () => {
+  const r = cleanSessionConfig({ ...cfg, rtModels: ['deepseek', '幽灵', 'tencent', 'compat', '再来'] }, allowed);
+  assert.deepEqual(r?.rtModels, ['deepseek', 'tencent', 'compat']);
 });

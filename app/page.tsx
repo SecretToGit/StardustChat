@@ -116,7 +116,7 @@ import { ConvergenceView } from '@/components/convergence';
 import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from '@/lib/convergence';
 // 「导入 .json」的白名单解析器：纯函数，不碰 key、不发请求，坏文件返回 null。
 // 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
-import { parseSessionImport } from '@/lib/session-io';
+import { parseSessionImport, cleanSessionConfig, type SessionConfig } from '@/lib/session-io';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -124,8 +124,13 @@ import { parseSessionImport } from '@/lib/session-io';
 /** 下拉框里的一项：内部代号、显示名、这家有没有配好 key */
 type ModelOption = { id: string; label: string; configured: boolean };
 
-/** 左侧会话列表里的一项：唯一 id、标题、最后更新时间（毫秒时间戳） */
-type ChatSession = { id: string; title: string; updatedAt: number };
+/**
+ * 左侧会话列表里的一项：唯一 id、标题、最后更新时间（毫秒时间戳）。
+ * config 是可选的「这个会话各自的配置」（模型 / 角色 / 模式 / 圆桌设置）：
+ * 升级前存下的老会话、导入的会话都没有它，切过去时保持当前配置不变。
+ * 用可选字段而不是必填，就是为了不改坏已有的 localStorage 数据。
+ */
+type ChatSession = { id: string; title: string; updatedAt: number; config?: SessionConfig };
 
 /**
  * /api/metrics 返回里「界面要显示」的那几个数字。
@@ -234,6 +239,14 @@ const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
 const titleOf = (text: string) => text.trim().slice(0, 20) || '新会话';
+/**
+ * freshSession(title)：造一个新的会话目录项，统一「新建 / 导入 / 迁移」三处的写法。
+ * 抽成顶层函数还有个实际原因：Date.now() 是不纯函数，直接写在组件函数体的
+ * 事件处理路径里会被 react-hooks/purity 规则报错（之前 performance.now 也遇到过）。
+ */
+function freshSession(title = '新会话'): ChatSession {
+  return { id: newId(), title, updatedAt: Date.now() };
+}
 
 /**
  * 首屏示例问题（v3 产品化第 ① 步）。
@@ -560,7 +573,9 @@ export default function Home() {
   // 所以不算往 Home() 里堆与单个 useChat 耦合的状态（当初为 L4 定的纪律③）。
   const [roundtableOn, setRoundtableOn] = useState(false);   // 是否开启多模型模式
   const [rtModels, setRtModels] = useState<string[]>([]);      // 勾选参与的模型代号
-  const [rtRounds, setRtRounds] = useState(1);                 // 讨论轮数 1 或 2（仅 discuss 用）
+  // 讨论轮数只有 1 或 2（对应 lib/roundtable.ts 的 MAX_ROUNDS）。
+  // 写成字面量联合而不是 number，才能直接放进 SessionConfig 存进会话配置里。
+  const [rtRounds, setRtRounds] = useState<1 | 2>(1);           // 仅 discuss 用
   // L4-B：编排模式。discuss=圆桌讨论，pipeline=起草/审校/定稿分工指派。
   // 用字面量联合类型，写错模式名编辑器会直接标红。
   const [rtMode, setRtMode] = useState<'discuss' | 'pipeline'>('discuss');
@@ -576,6 +591,9 @@ export default function Home() {
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
   const fileRef = useRef<HTMLInputElement>(null); // 隐藏的「选择文件」输入框，由侧栏按钮触发
+  // 记住「上一次的配置签名」，用来区分「用户真的改了下拉框」和「切会话时回填」。
+  // 空串表示还没记基线：第一次只记录、不写回，避免首屏把默认值硬塞进老会话。
+  const configSigRef = useRef('');
   const startedAtRef = useRef<number | null>(null); // 记下这一轮点「发送」的时刻，用来算首字延迟
   const listRef = useRef<HTMLDivElement>(null);    // 消息滚动容器，自动滚到底部要用它
   const stickRef = useRef(true);                   // 用户是否「贴着底部」看（往上翻历史时不要强行拉回去）
@@ -737,9 +755,7 @@ export default function Home() {
           return;
         }
         const legacy = localStorage.getItem('stardust-chat:messages');
-        const first: ChatSession = {
-          id: newId(), title: legacy ? '历史会话' : '新会话', updatedAt: Date.now(),
-        };
+        const first = freshSession(legacy ? '历史会话' : '新会话');
         if (legacy) {
           localStorage.setItem(msgKey(first.id), legacy);
           localStorage.removeItem('stardust-chat:messages');
@@ -749,7 +765,7 @@ export default function Home() {
         setActiveId(first.id);
       } catch {
         // 存储里的 JSON 坏了、或浏览器禁用了 localStorage：当成全新会话，别让页面崩
-        const first: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+        const first = freshSession();
         setSessions([first]);
         setActiveId(first.id);
       }
@@ -790,6 +806,33 @@ export default function Home() {
     if (!restoredRef.current || sessions.length === 0) return;
     try { localStorage.setItem(INDEX_KEY, JSON.stringify(sessions)); } catch { /* ignore */ }
   }, [sessions]);
+
+  /**
+   * 副作用 ③-b：把「当前这套界面配置」写回当前会话。
+   *
+   * 【解决什么痛点】配置以前是全局一份：在 A 会话选了腾讯 / 翻译 / 圆桌，
+   * 切到 B 会话还是这一套，再切回 A 也回不来了。现在配置跟会话走。
+   *
+   * 【为什么用签名而不是直接写】
+   * 依赖里有一堆 state，任何一次渲染都可能触发；用 JSON.stringify 比内容，
+   * 只有值真的变了才写一次 sessions，避免多余的渲染与 localStorage 写入。
+   * 第一次只记基线不写：老会话没有 config 字段，不该在首屏被硬塞一份。
+   * （/api/models 返回后设置默认厂商/参与模型，会算作一次「值变了」，
+   *   于是记录下当时的默认配置 —— 这本来就是该会话真实使用的配置。）
+   *
+   * setSessions 用函数式更新，且依赖里不含 sessions，所以不会形成循环。
+   */
+  useEffect(() => {
+    if (!restoredRef.current || !activeId) return;
+    const cfg: SessionConfig = {
+      model: selected, preset, mode, roundtableOn, rtModels, rtRounds, rtMode,
+    };
+    const sig = JSON.stringify(cfg);
+    if (!configSigRef.current) { configSigRef.current = sig; return; }
+    if (sig === configSigRef.current) return;
+    configSigRef.current = sig;
+    setSessions(prev => prev.map(s => s.id === activeId ? { ...s, config: cfg } : s));
+  }, [selected, preset, mode, roundtableOn, rtModels, rtRounds, rtMode, activeId]);
 
   /**
    * 副作用 ⑤：测「首字延迟」——从点发送到第一个字出现过了多久。
@@ -1030,7 +1073,7 @@ export default function Home() {
         setImportHint('导入失败：不是有效的 StardustChat 会话 .json');
         return;
       }
-      const fresh: ChatSession = { id: newId(), title: parsed.title, updatedAt: Date.now() };
+      const fresh = freshSession(parsed.title);
       setSessions(prev => [fresh, ...prev]);
       setActiveId(fresh.id);
       setMessages(parsed.messages as ChatUIMessage[]);
@@ -1063,6 +1106,22 @@ export default function Home() {
     if (id === activeId || busy) return;
     clearError();
     setActiveId(id);
+    // 配置随会话走：先清洗这个会话存过的 config，通过才整套回填。
+    // allowed 用 /api/models 的清单，某家 key 删了之后旧配置会整体作废，
+    // 界面保持当前配置（老会话 / 导入会话没有 config 时正是这个分支）。
+    // 同时把签名同步成回填后的值，避免上面的 ③-b 把它误判成「用户改了配置」。
+    const target = sessions.find(s => s.id === id);
+    const cfg = cleanSessionConfig(target?.config, options.map(o => o.id));
+    if (cfg) {
+      setSelected(cfg.model);
+      setPreset(cfg.preset);
+      setMode(cfg.mode);
+      setRoundtableOn(cfg.roundtableOn);
+      setRtModels(cfg.rtModels);
+      setRtRounds(cfg.rtRounds);
+      setRtMode(cfg.rtMode);
+      configSigRef.current = JSON.stringify(cfg);
+    }
     try {
       const raw = localStorage.getItem(msgKey(id));
       setMessages(raw ? (JSON.parse(raw) as ChatUIMessage[]) : []);
@@ -1083,7 +1142,7 @@ export default function Home() {
   function createSession() {
     if (busy) return;
     clearError();
-    const fresh: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+    const fresh = freshSession();
     setSessions(prev => [fresh, ...prev]);
     setActiveId(fresh.id);
     setMessages([]);
@@ -1104,7 +1163,7 @@ export default function Home() {
     try { localStorage.removeItem(msgKey(id)); } catch { /* ignore */ }
     const next = sessions.filter(s => s.id !== id);
     if (next.length === 0) {
-      const fresh: ChatSession = { id: newId(), title: '新会话', updatedAt: Date.now() };
+      const fresh = freshSession();
       setSessions([fresh]);
       setActiveId(fresh.id);
       setMessages([]);
@@ -1257,7 +1316,7 @@ export default function Home() {
                 <div className="mt-1 flex items-center gap-2">
                   <span className="text-zinc-500">轮数</span>
                   <select value={rtRounds} disabled={busy}
-                    onChange={e => setRtRounds(Number(e.target.value))}
+                    onChange={e => setRtRounds(Number(e.target.value) === 2 ? 2 : 1)}
                     className="rounded border px-2 py-1 text-xs">
                     {/* 1 / 2 对应 lib/roundtable.ts 的 MAX_ROUNDS=2，改上限时这里要同步 */}
                     <option value={1}>1 轮</option>
