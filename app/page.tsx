@@ -114,6 +114,9 @@ import { ConvergenceView } from '@/components/convergence';
 // stripConvergenceBlock 把机器协议从「给人读的正文」里剥掉，
 // convergenceFromTurns + convergenceMarkdown 再把同一份内容排版成人能读的表。
 import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from '@/lib/convergence';
+// 「导入 .json」的白名单解析器：纯函数，不碰 key、不发请求，坏文件返回 null。
+// 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
+import { parseSessionImport } from '@/lib/session-io';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -566,9 +569,13 @@ export default function Home() {
   const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
   const [ttft, setTtft] = useState<number | null>(null);     // 首字延迟（毫秒），null = 还没测到
   const [copiedId, setCopiedId] = useState('');                // 刚复制过的那条消息 id，用来把按钮临时变成「已复制」
+  // 导入结果的一句话提示（成功 / 失败原因）。这是本功能唯一新增的 state：
+  // 文件读完了总得告诉用户成没成，不能只写 console；3 秒后自动清空。
+  const [importHint, setImportHint] = useState('');
 
   // ── ref（改了不会触发渲染，只用来「记住」某件事）────────
   const restoredRef = useRef(false);              // 标记「历史是否已经恢复过」，防止重复执行
+  const fileRef = useRef<HTMLInputElement>(null); // 隐藏的「选择文件」输入框，由侧栏按钮触发
   const startedAtRef = useRef<number | null>(null); // 记下这一轮点「发送」的时刻，用来算首字延迟
   const listRef = useRef<HTMLDivElement>(null);    // 消息滚动容器，自动滚到底部要用它
   const stickRef = useRef(true);                   // 用户是否「贴着底部」看（往上翻历史时不要强行拉回去）
@@ -999,6 +1006,50 @@ export default function Home() {
   }
 
   /**
+   * importSession(file)：点侧栏「导入 .json」并选好文件后触发。
+   *
+   * 【为什么是「导出 .json」的对称操作】
+   * buildJson() 把 { title, messages } 原样写进文件；这里读回来，
+   * 用 parseSessionImport() 白名单清洗后新建一个会话，绝不覆盖现有会话。
+   * 清洗放在纯函数里：文件内容不可信（可能被手改、也可能是别的应用导出的），
+   * 直接塞给 setMessages 轻则白屏、重则把奇怪结构发回服务端。
+   *
+   * 【三点和已有会话逻辑保持一致】
+   *   ① 用 newId() 生成新 id，插到列表最前面（与 createSession 相同）；
+   *   ② 消息既 setMessages 也写进 msgKey，刷新后不会丢（副作用 ② 也会再写一次）；
+   *   ③ 生成中禁用，避免正在流出的字被导入的消息覆盖。
+   *
+   * 文件读取失败 / 格式不对时给一句中文提示，不弹窗打断；输入框的 value
+   * 每次都清空，这样连选同一个文件也能再次触发 onChange。
+   */
+  async function importSession(file: File) {
+    if (busy) return;
+    try {
+      const parsed = parseSessionImport(await file.text());
+      if (!parsed) {
+        setImportHint('导入失败：不是有效的 StardustChat 会话 .json');
+        return;
+      }
+      const fresh: ChatSession = { id: newId(), title: parsed.title, updatedAt: Date.now() };
+      setSessions(prev => [fresh, ...prev]);
+      setActiveId(fresh.id);
+      setMessages(parsed.messages as ChatUIMessage[]);
+      setInput('');
+      clearError();
+      try {
+        localStorage.setItem(msgKey(fresh.id), JSON.stringify(parsed.messages));
+        localStorage.setItem(ACTIVE_KEY, fresh.id);
+      } catch { /* ignore */ }
+      setImportHint(`已导入 ${parsed.messages.length} 条消息`);
+    } catch {
+      setImportHint('导入失败：文件读取出错');
+    } finally {
+      if (fileRef.current) fileRef.current.value = '';
+      setTimeout(() => setImportHint(''), 3000);
+    }
+  }
+
+  /**
    * switchTo(id)：点左侧某个会话时切换过去。
    * 先记新的 activeId，再从 localStorage 读出那个会话的消息并整批替换。
    * busy 时禁止切换：否则正在流出的字可能写进另一个会话的键里。
@@ -1255,6 +1306,17 @@ export default function Home() {
               disabled={messages.length === 0 || busy}
               className="flex-1 rounded border px-2 py-1 disabled:opacity-40">导出 .json</button>
           </div>
+          {/* 导入是导出的对称操作：新建一个会话，不覆盖任何现有会话。
+              真正的 <input type="file"> 隐藏起来，由按钮调用 .click() 触发，
+              这样按钮能和其它控件保持一样的样式与禁用规则。 */}
+          <button type="button" onClick={() => fileRef.current?.click()} disabled={busy}
+            className="mt-1 rounded border px-2 py-1 disabled:opacity-40">导入 .json</button>
+          <input ref={fileRef} type="file" accept=".json,application/json" className="hidden"
+            onChange={e => {
+              const f = e.target.files?.[0];
+              if (f) void importSession(f);
+            }} />
+          {importHint && <div className="text-zinc-400">{importHint}</div>}
         </div>
 
         {/* 运行统计（可观测性）：数据来自 /api/metrics，是「本实例本次启动以来」的累计值。

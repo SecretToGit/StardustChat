@@ -1,0 +1,107 @@
+/**
+ * 文件：tests/session-io.test.ts —— lib/session-io.ts 的单元测试
+ *
+ * 【怎么跑】npm test（和其它用例一起跑）
+ * 【为什么能直接测】只 import 纯函数文件，不起 dev server、不读 .env.local、不花 token。
+ * 【这里在验什么】导入 .json 的白名单清洗：坏数据一律挡住，好数据尽量保住。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseSessionImport,
+  cleanMessages,
+  MAX_IMPORT_MESSAGES,
+  MAX_IMPORT_TEXT_CHARS,
+  MAX_IMPORT_TITLE_CHARS,
+} from '../lib/session-io.ts';
+
+/** 造一份和 buildJson() 相同形状的标准导出文件 */
+function exported(messages: unknown[], title = '我的会话'): string {
+  return JSON.stringify({ app: 'StardustChat', title, exportedAt: '2026-12-22T00:00:00.000Z', messages });
+}
+/** 造一条标准消息 */
+const msg = (id: string, role: string, text: string, extra: object = {}) => ({
+  id, role, parts: [{ type: 'text', text }], ...extra,
+});
+
+// ── parseSessionImport：整份文件的解析 ──────────────────────
+
+test('标准导出文件能原样往返，标题与消息都在', () => {
+  const r = parseSessionImport(exported([msg('u1', 'user', '你好'), msg('a1', 'assistant', '嗨')]));
+  assert.ok(r);
+  assert.equal(r.title, '我的会话');
+  assert.equal(r.messages.length, 2);
+  assert.equal(r.messages[0].id, 'u1');
+  assert.deepEqual(r.messages[0].parts, [{ type: 'text', text: '你好' }]);
+});
+
+test('坏 JSON / 非对象 / 缺 messages / 空消息一律返回 null', () => {
+  assert.equal(parseSessionImport('{坏'), null);
+  assert.equal(parseSessionImport('null'), null);
+  assert.equal(parseSessionImport('[]'), null);
+  assert.equal(parseSessionImport('{"title":"x"}'), null);
+  assert.equal(parseSessionImport(exported([])), null);
+  assert.equal(parseSessionImport('{"messages":"不是数组"}'), null);
+});
+
+test('标题缺失或超长都有兜底，不会把 undefined 显示到界面', () => {
+  assert.equal(parseSessionImport(exported([msg('u', 'user', '问')], ''))?.title, '导入会话');
+  const long = '标'.repeat(200);
+  const r = parseSessionImport(exported([msg('u', 'user', '问')], long));
+  assert.equal(r?.title.length, MAX_IMPORT_TITLE_CHARS);
+});
+
+// ── cleanMessages：白名单清洗 ───────────────────────────────
+
+test('不认识的角色、缺 parts、非字符串正文的片段都被丢掉', () => {
+  const out = cleanMessages([
+    msg('a', 'hacker', '越权'),
+    { id: 'b', role: 'user' },
+    { id: 'c', role: 'user', parts: [{ type: 'text', text: 123 }] },
+    { id: 'd', role: 'user', parts: [{ type: '未知类型', data: 1 }] },
+    msg('e', 'assistant', '正常'),
+  ]);
+  assert.deepEqual(out.map(m => m.id), ['e']);
+});
+
+test('data-roundtable / 工具片段与 metadata 都保住，圆桌消息导入后仍能渲染', () => {
+  const out = cleanMessages([
+    {
+      id: 'rt', role: 'assistant',
+      parts: [
+        { type: 'step-start' },
+        { type: 'data-roundtable', id: 't0', data: { index: 0, text: '发言' } },
+        { type: 'tool-webSearch', toolCallId: 'c1', state: 'output-available', output: '结果' },
+      ],
+      metadata: { pinned: true, evidence: { id: 'ev1', replayKey: 'abc' } },
+    },
+  ]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].parts.length, 3);
+  assert.deepEqual((out[0] as { metadata?: { pinned?: boolean } }).metadata?.pinned, true);
+});
+
+test('重复 id 会被改写，缺 id 会补上，React 的 key 不会撞', () => {
+  const out = cleanMessages([
+    msg('x', 'user', '一'), { role: 'user', parts: [{ type: 'text', text: '二' }] }, msg('x', 'user', '三'),
+  ]);
+  assert.equal(out.length, 3);
+  assert.equal(new Set(out.map(m => m.id)).size, 3);
+  assert.ok(out.every(m => typeof m.id === 'string' && m.id.length > 0));
+});
+
+test('条数上限与单段正文截断，坏文件撑不爆界面', () => {
+  const many = Array.from({ length: MAX_IMPORT_MESSAGES + 30 }, (_, i) =>
+    msg(`m${i}`, 'user', 'x'));
+  assert.equal(cleanMessages(many).length, MAX_IMPORT_MESSAGES);
+  const long = msg('u', 'user', '字'.repeat(MAX_IMPORT_TEXT_CHARS + 100));
+  const out = cleanMessages([long]);
+  const part = out[0].parts[0] as { text: string };
+  assert.equal(part.text.length, MAX_IMPORT_TEXT_CHARS);
+});
+
+test('一条消息最多 50 个片段，数组字段也限长', () => {
+  const parts = Array.from({ length: 80 }, (_, i) => ({ type: 'text', text: String(i) }));
+  const out = cleanMessages([{ id: 'u', role: 'user', parts }]);
+  assert.equal(out[0].parts.length, 50);
+});
