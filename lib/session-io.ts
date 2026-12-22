@@ -1,6 +1,6 @@
 /**
  * ============================================================
- * 文件：lib/session-io.ts —— 会话导入 / 配置 / 锚点 / 事件的纯逻辑层
+ * 文件：lib/session-io.ts —— 会话导入 / 配置 / 草稿 / 锚点 / 事件的纯逻辑层
  * ============================================================
  *
  * 【这个文件是干什么的】
@@ -176,4 +176,29 @@ export function cleanSessionConfig(raw: unknown, allowed: string[]): SessionConf
     rtRounds: c.rtRounds,
     rtMode: c.rtMode,
   };
+}
+
+// ── 每个会话各自的输入框草稿 ────────────────────────────────
+
+/**
+ * 草稿上限 20000 字符，刻意比输入上限 MAX_INPUT_CHARS = 8000 宽。
+ * 理由：用户可能粘贴了一大段还没删完就关了标签；恢复时宁可整段还给他，
+ * 由界面已有的 tooLong 提示「超出上限、发不出去」，也不静默砍掉后半段。
+ * 20000 同时也是导入正文的限长，能挡住被恶意塞进 localStorage 的超大字符串。
+ */
+export const MAX_DRAFT_CHARS = 20_000;
+
+/**
+ * cleanDraft(raw)：把 localStorage 里的草稿洗成可以直接塞进输入框的字符串。
+ *
+ * 【为什么返回空串而不是 null】
+ * 「没有草稿」和「草稿是空字符串」对输入框来说是同一件事（都清空），
+ * 界面拿到结果直接 setInput 即可，不用再判空分支。
+ * 只有真正的字符串才接受：万一有人手动把某键改成对象 / 数组 / 数字，
+ * 直接塞进 <input value={...}> 会让 React 报「受控组件值类型不对」。
+ * 超过上限才 slice 截断，正常长度原样返回，不改动用户输入的一个字。
+ */
+export function cleanDraft(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.slice(0, MAX_DRAFT_CHARS);
 }

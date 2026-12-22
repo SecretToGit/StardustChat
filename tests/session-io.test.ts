@@ -11,7 +11,9 @@ import {
   parseSessionImport,
   cleanMessages,
   cleanSessionConfig,
+  cleanDraft,
   type SessionConfig,
+  MAX_DRAFT_CHARS,
   MAX_IMPORT_MESSAGES,
   MAX_IMPORT_TEXT_CHARS,
   MAX_IMPORT_TITLE_CHARS,
@@ -137,4 +139,26 @@ test('坏字段 / 缺字段一律返回 null，老会话没有 config 就保持�
 test('参与模型过滤到可用清单并限长，不会留幽灵代号', () => {
   const r = cleanSessionConfig({ ...cfg, rtModels: ['deepseek', '幽灵', 'tencent', 'compat', '再来'] }, allowed);
   assert.deepEqual(r?.rtModels, ['deepseek', 'tencent', 'compat']);
+});
+
+// ── cleanDraft：每会话草稿白名单 ────────────────────────────
+
+test('正常草稿原样返回，一个字都不改', () => {
+  const text = '帮我把这段中文润色成正式邮件：\n明天下午的会我可能晚到十分钟';
+  assert.equal(cleanDraft(text), text);
+});
+
+test('不是字符串一律返回空串，坏数据不会塞进受控输入框', () => {
+  assert.equal(cleanDraft(null), '');
+  assert.equal(cleanDraft(undefined), '');
+  assert.equal(cleanDraft(123), '');
+  assert.equal(cleanDraft({ text: '伪装成对象' }), '');
+  assert.equal(cleanDraft(['数组']), '');
+});
+
+test('超长草稿截断到上限，恢复后由界面 tooLong 提示而不是静默丢字', () => {
+  const out = cleanDraft('字'.repeat(MAX_DRAFT_CHARS + 500));
+  assert.equal(out.length, MAX_DRAFT_CHARS);
+  // 8000 是输入上限，草稿上限更宽：超长内容能完整还给用户自己删
+  assert.ok(MAX_DRAFT_CHARS > 8000);
 });

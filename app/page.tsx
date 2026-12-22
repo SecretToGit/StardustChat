@@ -116,7 +116,7 @@ import { ConvergenceView } from '@/components/convergence';
 import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from '@/lib/convergence';
 // 「导入 .json」的白名单解析器：纯函数，不碰 key、不发请求，坏文件返回 null。
 // 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
-import { parseSessionImport, cleanSessionConfig, type SessionConfig } from '@/lib/session-io';
+import { parseSessionImport, cleanSessionConfig, cleanDraft, type SessionConfig } from '@/lib/session-io';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -229,12 +229,15 @@ type ChatMetadata = {
 /** 把上面的 metadata 类型「贴」到标准消息类型上，这样写 message.metadata.usage 才有提示 */
 type ChatUIMessage = UIMessage<ChatMetadata>;
 
-// ── localStorage 的三个键 ─────────────────────────────────
-// 为什么要分三个：会话列表、当前选中哪个会话、每个会话的消息，各存各的，互不覆盖。
+// ── localStorage 的键 ─────────────────────────────────────
+// 为什么要分开存：会话目录、当前选中哪个会话、每个会话的消息、每个会话的草稿，
+// 各存各的，互不覆盖。带会话 id 的那两个键让「一个会话一份数据」成为自然结果。
 const INDEX_KEY = 'stardust-chat:sessions';   // 存「所有会话的目录」（ChatSession[]）
 const ACTIVE_KEY = 'stardust-chat:active';    // 存「当前会话的 id」这个字符串
 /** 每个会话的消息单独一个键：stardust-chat:messages:<会话id> */
 const msgKey = (id: string) => `stardust-chat:messages:${id}`;
+/** 每个会话「还没发出去的输入框文字」单独一个键，切会话/刷新/误关标签后能找回来 */
+const draftKey = (id: string) => `stardust-chat:draft:${id}`;
 /** 生成一个短随机 id：Math.random 转 36 进制后取一小段，够本地使用 */
 const newId = () => Math.random().toString(36).slice(2, 10);
 /** 用第一条用户消息的前 20 个字当会话标题；内容为空就回退成「新会话」 */
@@ -737,6 +740,9 @@ export default function Home() {
    *
    * 兼容处理：如果找到了早期版本用的单键 'stardust-chat:messages'，
    * 就把它迁移成一个叫「历史会话」的会话，避免升级后旧对话凭空消失。
+   *
+   * 草稿恢复也放在这里：读完当前会话的消息，顺手从 draftKey(valid) 读回
+   * 上次没发出去的文字。用 cleanDraft 洗一遍，坏数据只当没有草稿。
    */
   // ① 恢复
   useEffect(() => {
@@ -752,6 +758,7 @@ export default function Home() {
           setActiveId(valid);
           const raw = localStorage.getItem(msgKey(valid));
           if (raw) setMessages(JSON.parse(raw) as ChatUIMessage[]);
+          setInput(cleanDraft(localStorage.getItem(draftKey(valid))));
           return;
         }
         const legacy = localStorage.getItem('stardust-chat:messages');
@@ -796,6 +803,29 @@ export default function Home() {
       localStorage.setItem(ACTIVE_KEY, activeId);
     } catch { /* ignore */ }
   }, [messages, status, activeId]);
+
+  /**
+   * 副作用 ②-b：把「当前会话输入框里还没发出去的文字」写进 localStorage。
+   *
+   * 【解决什么痛点】写到一半去切会话、刷新页面、或误关标签，文字就白打了。
+   * 现在每敲一个字都存当前会话专属的 draftKey，恢复时按会话读回来。
+   *
+   * 【为什么按会话分键】draftKey(会话id) 与 msgKey(会话id) 一一对应，
+   * A 会话的草稿不会跑到 B 会话里；删会话时顺手删键，不留垃圾。
+   *
+   * 空字符串用 removeItem 而不是存个空串：既省空间，也让「这个会话没有草稿」
+   * 在存储里一目了然。发送成功后的 setInput('') 会自动走到这个分支。
+   *
+   * 和结构相同的 ② 一样：effect 里只有 localStorage 操作、没有 setState，
+   * 避免触发 set-state-in-effect 那条 lint 规则；也不发任何网络请求。
+   */
+  useEffect(() => {
+    if (!restoredRef.current || !activeId) return;
+    try {
+      if (input) localStorage.setItem(draftKey(activeId), input);
+      else localStorage.removeItem(draftKey(activeId));
+    } catch { /* ignore */ }
+  }, [input, activeId]);
 
   /**
    * 副作用 ④：会话列表本身也要持久化（标题、新建、删除都靠它）。
@@ -1064,6 +1094,7 @@ export default function Home() {
    *
    * 文件读取失败 / 格式不对时给一句中文提示，不弹窗打断；输入框的 value
    * 每次都清空，这样连选同一个文件也能再次触发 onChange。
+   * setInput('') 同时让这个新导入的会话从空草稿开始（②-b 会清掉对应键）。
    */
   async function importSession(file: File) {
     if (busy) return;
@@ -1101,6 +1132,10 @@ export default function Home() {
    * clearError()：error 是 useChat 的全局状态，不会随会话切换自动清空。
    * 不主动清的话，切到一个正常的会话里还会挂着上一个会话的错误提示，
    * 看起来像「这个会话也坏了」。
+   *
+   * 草稿随会话走：和配置回填同一批处理里 setInput(目标会话草稿)。
+   * setActiveId 与 setInput 一起更新，上面的 ②-b 看到的就是「新会话 + 新草稿」，
+   * 不会把上一个会话的文字误写进新会话的键里。
    */
   function switchTo(id: string) {
     if (id === activeId || busy) return;
@@ -1125,8 +1160,9 @@ export default function Home() {
     try {
       const raw = localStorage.getItem(msgKey(id));
       setMessages(raw ? (JSON.parse(raw) as ChatUIMessage[]) : []);
+      setInput(cleanDraft(localStorage.getItem(draftKey(id))));
       localStorage.setItem(ACTIVE_KEY, id);
-    } catch { setMessages([]); }
+    } catch { setMessages([]); setInput(''); }
   }
 
   /**
@@ -1138,6 +1174,9 @@ export default function Home() {
    * 它拿到的是 React 手上最新的列表，而不是本次渲染时闭包里的旧 sessions。
    * 如果写成 [fresh, ...sessions]，极快连点两次「新建」时，
    * 第二次会基于旧列表覆盖第一次的结果，凭空丢掉一个会话。
+   *
+   * setInput('')：新会话从空输入框开始，草稿不跟着上一个会话串过来；
+   * 和 setActiveId 同一批处理，②-b 会顺手把新会话那个不存在的草稿键清掉。
    */
   function createSession() {
     if (busy) return;
@@ -1146,12 +1185,13 @@ export default function Home() {
     setSessions(prev => [fresh, ...prev]);
     setActiveId(fresh.id);
     setMessages([]);
+    setInput('');
     try { localStorage.setItem(ACTIVE_KEY, fresh.id); } catch { /* ignore */ }
   }
 
   /**
    * removeSession(id)：删除一个会话。
-   * 先删掉它单独存的消息键，再从目录里移除。
+   * 先删掉它单独存的消息键和草稿键，再从目录里移除（草稿键不删会变成存储垃圾）。
    * 如果删光了，就直接补一个全新的空会话（列表不能是空的）。
    * 如果删的正是当前会话，就自动切到剩下的第一个。
    * 同样先 clearError()：删掉的如果是出过错的那个会话，
@@ -1160,13 +1200,17 @@ export default function Home() {
   function removeSession(id: string) {
     if (busy) return;
     clearError();
-    try { localStorage.removeItem(msgKey(id)); } catch { /* ignore */ }
+    try {
+      localStorage.removeItem(msgKey(id));
+      localStorage.removeItem(draftKey(id));
+    } catch { /* ignore */ }
     const next = sessions.filter(s => s.id !== id);
     if (next.length === 0) {
       const fresh = freshSession();
       setSessions([fresh]);
       setActiveId(fresh.id);
       setMessages([]);
+      setInput('');
       try { localStorage.setItem(ACTIVE_KEY, fresh.id); } catch { /* ignore */ }
       return;
     }
