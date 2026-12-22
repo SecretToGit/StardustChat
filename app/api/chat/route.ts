@@ -9,9 +9,17 @@
  *   ② 加载角色指令 / 研究模式指令，并检索本地知识库、把命中的资料拼进系统指令
  *   ③ 调用模型（选中厂商不可用时按注册表顺序自动降级），拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
- *   ⑤ 生成结束时把 token 用量、工具统计和引用资料清单一起回传前端
+ *   ⑤ 生成结束时把 token 用量、工具统计、引用资料清单和「证据账本」一起回传前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
  *   ⑦ 在关键节点打结构化日志、累计进程内指标（可观测性）
+ *
+ * 【⑤ 里的「证据账本」是什么】
+ * 光存「你问了什么、AI 答了什么」，隔一周就不知道这条回答当时用了哪家模型、
+ * 哪个角色、发了多少条历史、命中了哪几块资料、工具调了几次，也就无法复现。
+ * 所以 finish 时用 lib/ledger.ts 的 buildLedgerEntry() 生成一条**不含正文**的
+ * 运行记录（配置 + 统计 + 输入内容指纹），随 metadata 存进浏览器本地，
+ * 并给一个可重算的 replayKey 供界面校验。规则只有一份纯函数，
+ * 界面展示、导出文本、单测断言都 import 它，不会出现三套口径。
  * 限流特意排在所有步骤之前：被挡下的请求连请求体都不该解析，
  * 更不该走到模型调用，这样才真正省下成本。
 
@@ -62,7 +70,12 @@ import { checkRateLimit } from '@/lib/rate-limit';
 // 这里只 import 来用；界面上的「预算预演」也调同一份，
 // 这样显示的保留 / 丢弃条数才和服务端真发的完全一致。
 // isPinned 用来数「本次真正生效的钉住消息」，只写进响应头方便 DevTools 观察。
-import { truncate, isPinned } from '@/lib/context';
+// textOf 用来给证据账本取每条上下文的纯文本（只算指纹，不写进账本）；
+// MAX_CONTEXT_CHARS 显式传给 truncate，账本记的就是同一个常量。
+import { truncate, isPinned, textOf, MAX_CONTEXT_CHARS } from '@/lib/context';
+// ③ 可复现会话：证据账本的生成规则（纯函数，不读 key、不发请求）。
+// 服务端负责「生成」，界面负责「展示与校验」，两边共用这一份。
+import { buildLedgerEntry } from '@/lib/ledger';
 
 
 export const maxDuration = 60;
@@ -165,6 +178,12 @@ export async function POST(req: Request) {
   // 放在最前面，才能把限流、解析、模型创建的时间一并算进去。
   const startedAt = Date.now();
 
+  // 本次请求的短 id，用于把「一次 HTTP 请求」「响应头」「消息里的账本」
+  // 「终端里的结构化日志」四者对上号。写法与页面里生成会话 id 一致。
+  // 它只是人眼用的标签，不参与 replayKey 计算、也不承担任何安全用途，
+  // 所以不需要 crypto 级随机数；同样的问题重发会得到不同 id、相同指纹。
+  const evidenceId = Math.random().toString(36).slice(2, 10);
+
   /** 被限流 / 校验挡下时统一记一笔，避免几个 400 分支各写一遍 */
   const recordBlocked = (reason: string) => {
     recordRequest({
@@ -225,6 +244,10 @@ export async function POST(req: Request) {
   const explainError = (error: unknown) => explain(error, timedOut, timeoutMs);
   // 本次请求的工具预算。研究模式要查证更多要点，所以放宽一些。
   const toolCallBudget = research ? RESEARCH_TOOL_CALL_BUDGET : TOOL_CALL_BUDGET;
+  // 本次请求允许模型走几步。原来这个三元式直接写在下面的 stopWhen 里，
+  // 现在提成变量：证据账本要记「真正生效的值」，必须与 stopWhen 引用同一份，
+  // 而不是在账本里再抄一遍字面量（抄一遍迟早会漂移到对不上）。
+  const maxSteps = research ? 8 : 5;
 
   /**
    * 本次请求的「累计统计」。
@@ -275,7 +298,10 @@ export async function POST(req: Request) {
   //    「钉住历史」的标记就在每条消息的 metadata.pinned 里，
   //    由 lib/context.ts 的 truncate() 自己识别并按上限生效，
   //    所以本接口不需要新增请求体字段，也不必在这里做校验（防线在纯逻辑层）。
-  const context = truncate(messages);
+  // 把默认预算显式化再传进去：truncate 的默认值本来就是 MAX_CONTEXT_CHARS，
+  // 行为零变化，但账本记的 contextBudget 可以和这里引用同一个常量。
+  const contextBudget = MAX_CONTEXT_CHARS;
+  const context = truncate(messages, contextBudget);
   if (context.length === 0) {
     recordBlocked('没有可发送的用户消息');
     return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
@@ -312,6 +338,9 @@ export async function POST(req: Request) {
     'X-Rag-Hits': String(hits.length),
     // 限流：本次之后这个窗口还剩几次，方便 DevTools 观察名额递减
     'X-RateLimit-Remaining': String(limit.remaining),
+    // 证据账本：本次请求的短 id，和 finish metadata 里的 evidence.id 一致。
+    // 有了它就能在 DevTools 里把「这条 HTTP 响应」和「消息上那条账本」对上号。
+    'X-Evidence-Id': evidenceId,
   };
 
   // ③ 造模型对象 + 自动降级。这一步在「开始流之前」，抛错不会进流，
@@ -491,7 +520,8 @@ export async function POST(req: Request) {
     // 这个上限必须有，否则模型可能反复调用工具，无限消耗额度。
     // 注意：这里限制的是「步骤」，不是工具调用总次数；
     // 同一步里模型可以并行调用多个工具，因此它不是严格的费用预算。
-    stopWhen: stepCountIs(research ? 8 : 5),
+    // 上面的 maxSteps 同时被证据账本记录，两处永远引用同一个变量。
+    stopWhen: stepCountIs(maxSteps),
 
   });
 
@@ -503,13 +533,14 @@ export async function POST(req: Request) {
       stream: result.stream,
       // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
       // 拼进流里发给前端，前端会把它存到 message.metadata 上。
-      // 现在一共带回六类字段：
+      // 现在一共带回七类字段：
       //   usage        token 用量（输入 / 输出 / 合计）
       //   model        实际用的是哪家厂商（降级后是换过去的那家）
       //   fallbackFrom 若发生自动降级，记下原本选的是谁
       //   preset       用的是哪个角色（如 translate）
       //   toolStats    本次请求累计调了几次工具、读了多少正文、预算是否触顶
       //   citations    本次检索命中的知识块清单，供界面展示「引用资料」
+      //   evidence     ③ 证据账本：配置 + 统计 + 输入内容指纹 + 可校验的 replayKey
       //
       // 为什么 model / preset 现在就要存：以后做「多模型并排」和「圆桌讨论」时，
       // 需要靠这两个字段区分「这句话是谁、用什么身份说的」。
@@ -534,6 +565,39 @@ export async function POST(req: Request) {
           totalTokens: usage.totalTokens ?? 0,
         };
 
+        // ③ 证据账本：把「这次链路是怎么跑出来的」记成一条不含正文的运行记录。
+        // 为什么放在 finish 而不是请求开头：此刻 stats（工具账单）、hits（检索命中）、
+        // usage（真实用量）才全部定稿，账本不会记到半成品。
+        // config 里各项都是上面真正生效的变量而不是重新抄的字面量，
+        // 这样照着账本回填配置才能复现同一条链路。
+        // contextLines 只是原料：buildLedgerEntry 算完指纹就丢弃它，
+        // 所以 SSE 和浏览器 localStorage 里都不会多出一份对话正文。
+        const evidence = buildLedgerEntry({
+          id: evidenceId,
+          at: Date.now(),
+          config: {
+            model: actualModel,   // 降级后是真正成功的那家，不是用户原本选的
+            preset,
+            research,
+            contextBudget,
+            toolBudget: toolCallBudget,
+            maxSteps,
+            timeoutMs,
+          },
+          contextLines: context.map(m => ({ role: m.role, text: textOf(m) })),
+          dropped,
+          pinned: pinnedKept,
+          citations: hits.map(h => ({
+            id: h.chunk.id,
+            title: h.chunk.title,
+            score: h.score,
+            matched: h.matched,
+          })),
+          tools: { ...stats, budget: toolCallBudget, research },
+          usage,
+          fallbackFrom,
+        });
+
         // finish 发生在整条流结束时：此刻用量、工具统计都已定稿，
         // 正好把这一笔请求记进指标与结构化日志（可观测性）。
         // 只记数字和英文代号，绝不记请求正文、更不记 key。
@@ -546,6 +610,9 @@ export async function POST(req: Request) {
           event: 'chat_finish', model: actualModel, preset, research,
           tokens: metricsUsage.totalTokens, toolCalls: stats.toolCalls,
           durationMs: Date.now() - startedAt,
+          // 账本 id 与复现指纹也进结构化日志：终端里能直接和消息上的账本对上号。
+          // 只记短 id 与 16 位指纹，不记任何正文或 key。
+          evidence: evidenceId, replayKey: evidence.replayKey,
           ...(fallbackFrom ? { fallbackFrom } : {}),
         });
 
@@ -576,6 +643,10 @@ export async function POST(req: Request) {
             score: h.score,
             matched: h.matched,
           })),
+          // ③ 证据账本：整份挂在助手消息的 metadata.evidence 上，
+          // 随消息一起存 localStorage、一起导出；界面用 verifyLedger() 校验它。
+          // 老消息没有这个字段，前端靠可选问号兼容（见 ChatMetadata）。
+          evidence,
         };
       },
 

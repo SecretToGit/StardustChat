@@ -19,6 +19,11 @@
  * 它只做展示，不改 useChat 的 messages / status，也不新增请求。
  * 每条消息可「钉住」：标记写进 message.metadata.pinned，随消息一起存本地、
  * 一起发给服务端，裁剪时优先保留（上限见 lib/context.ts）。
+ * 普通聊天的助手回答还带一份「证据账本」（metadata.evidence）：记录当时用的
+ * 配置、上下文统计、检索命中、工具账单与可校验的复现指纹，界面可展开查看、
+ * 导出时一起带走，并能「按此配置重放」同一问题（见 components/evidence.tsx）。
+ * 圆桌接口自行组装提示词、不走这套裁剪 / RAG / 工具，因此不生成账本，
+ * 界面会明确标「不适用」，而不是拼一份对不上的假记录。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -89,6 +94,15 @@ import { MAX_MODELS, MIN_MODELS } from '@/lib/roundtable';
 // 钉住历史的两道上限，和服务端裁剪用的是同一份常量：
 // 界面据此禁用「钉住」按钮并写进预演说明，不会出现「界面让钉、后端不认」。
 import { MAX_PINNED_MESSAGES, PINNED_CHAR_LIMIT } from '@/lib/context';
+// ③ 证据账本的纯函数：界面负责「清洗校验 / 导出成文 / 复现配置」，
+// 服务端负责「生成」，两边 import 同一份 lib/ledger.ts，口径永远一致。
+// 它不读环境变量、不碰 key、不发请求，浏览器打包进来是安全的。
+import { parseLedgerEvidence, ledgerMarkdown, replayConfigOf } from '@/lib/ledger';
+// 只借类型的那部分仍写成 import type：编译后整行擦掉。
+import type { LedgerEntry } from '@/lib/ledger';
+// 证据卡：显示账本、当场校验指纹、提供「按此配置重放」入口。
+// 和 ContextPreview 一样是纯展示组件，不碰 useChat 的状态。
+import { EvidenceView } from '@/components/evidence';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -183,6 +197,13 @@ type ChatMetadata = {
   };
   /** L4 预留的「阶段」字段，和 model / round 是一组；老消息没有就是 undefined */
   stage?: string;
+  /**
+   * ③ 证据账本：这条回答当时用的配置、上下文统计、检索命中、
+   * 工具账单与可校验的复现指纹。服务端在 finish 的 messageMetadata 里生成，
+   * 随消息存进 localStorage。只记统计与指纹，不含对话正文与 key。
+   * 老消息和圆桌消息都没有这个字段，界面据此不显示账本区块。
+   */
+  evidence?: LedgerEntry;
 };
 
 
@@ -274,6 +295,37 @@ function toolSummary(stats?: ChatMetadata['toolStats']) {
  */
 const textOf = (message: ChatUIMessage) =>
   message.parts.map(part => (part.type === 'text' ? part.text : '')).join('');
+
+/**
+ * questionBefore(messages, index)：找「第 index 条助手消息之前」最近的用户问题。
+ *
+ * ③ 「按此配置重放」要靠它拿到「同一问题」。为什么倒序找：
+ * 一轮问答之间可能夹着工具卡片、圆桌发言块等助手消息，往回遇到的
+ * 第一条 role === 'user' 才是这一轮真正的问题。
+ * 找不到、或问题超过 MAX_INPUT_CHARS（发不出去）就返回空串，
+ * 界面据此禁用重放按钮，不给出点了没反应的死按钮。
+ */
+/**
+ * markRequestStart(ref)：记下一轮请求的开始时刻，供首字延迟计算。
+ * 放在组件外的顶层：react-hooks/purity 规则禁止「组件体内直接调用
+ * performance.now() 这类不纯函数」，而重放是通过内联箭头传给子组件的，
+ * 规则无法像 onSubmit={submit} 那样把它识别成事件处理器。
+ * 抽成顶层辅助函数后计时逻辑仍只有一处，语义与 submit / retry 完全一致。
+ */
+function markRequestStart(ref: { current: number | null }) {
+  ref.current = performance.now();
+}
+
+function questionBefore(messages: ChatUIMessage[], index: number): string {
+  for (let k = index - 1; k >= 0; k--) {
+    if (messages[k].role === 'user') {
+      const text = textOf(messages[k]).trim();
+      return text.length > MAX_INPUT_CHARS ? '' : text;
+    }
+  }
+  return '';
+}
+
 /**
  * errorText(error)：前端侧的最后一层兜底（v3 产品化第 ③ 步）。
  *
@@ -406,6 +458,11 @@ function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
         cs.forEach((c, i) => lines.push(`> [${i + 1}] ${c.title} · 相关度 ${c.score.toFixed(2)} · 命中 ${c.matched.join(' / ')}`));
         lines.push('');
       }
+      // ③ 证据账本：用同一份纯函数生成，和界面折叠卡、服务端记录三处口径一致。
+      // parseLedgerEvidence 先清洗（老消息 / 坏数据返回 null），顺便挡住伪造字段。
+      // ledgerMarkdown 自带 ### 小标题与校验状态，直接作为一段拼进文档即可。
+      const ev = parseLedgerEvidence(m.metadata?.evidence);
+      if (ev) lines.push(ledgerMarkdown(ev), '');
     }
   }
   return lines.join('\n');
@@ -414,8 +471,9 @@ function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
 /**
  * buildJson(title, messages)：导出结构化 JSON，保留 messages 原样。
  * 和 Markdown 的区别：这里连 parts、metadata 都完整留下，便于以后做
- * 「导入恢复」或拿去分析。JSON.stringify 第三个参数 2 是缩进空格数，
- * 让人直接打开文件时也能读。
+ * 「导入恢复」或拿去分析。messages 原样保留，所以每条助手消息的
+ * metadata.evidence（证据账本）也在里面，导入后仍可用 verifyLedger() 校验。
+ * JSON.stringify 第三个参数 2 是缩进空格数，让人直接打开文件时也能读。
  */
 function buildJson(title: string, messages: ChatUIMessage[]): string {
   return JSON.stringify({
@@ -846,6 +904,51 @@ export default function Home() {
   }
 
   /**
+   * replayEvidence(raw, index)：点证据卡里的「按此配置重放」时触发。
+   *
+   * 【复现到底复现了什么】
+   * 把账本里的模型 / 角色 / 模式填回界面，再拿 questionBefore() 找到的原问题
+   * 在**当前会话末尾**重新发一次（不是覆盖旧回答）。新回答会带自己的账本。
+   * 因为多出上一轮问答、发送上下文变长，两次 replayKey 通常不同 ——
+   * replayKey 是「链路指纹」而非「问题指纹」，这正是它如实可信的地方。
+   *
+   * 【为什么不靠 setState 的结果去发消息】
+   * React 的 setState 是异步的，紧接着调 sendMessage 读到的还是旧配置。
+   * 所以这里显式把 { model, preset, mode } 传进 body（与 submit() 同一个坑），
+   * 上面的几个 setXxx 只是为了让下拉框同步显示「配置已被还原」。
+   *
+   * 【两个刻意的小差异】
+   *   ① preset 为空串表示「通用助手」，下拉框没有这个选项，
+   *      界面回退显示 DEFAULT_PRESET_ID，但 body 仍发空串（与账本一致）。
+   *   ② 厂商若已下线 / 未配 key，界面保持当前选择，body 照发账本里的 id，
+   *      服务端按降级链处理，并把「实际用的那家」写进新账本 —— 如实反映，
+   *      而不是悄悄改成别家假装复现成功。
+   * 另外关掉圆桌开关：圆桌消息本来就没有账本，重放必须走 /api/chat。
+   * transport 只看 body 里有没有 roundtable，本次不带，就不会改道。
+   */
+  function replayEvidence(raw: unknown, index: number) {
+    if (busy) return;
+    // 先清洗：坏数据 / 老消息直接不动作，和界面显示用的是同一个解析器
+    const entry = parseLedgerEvidence(raw);
+    if (!entry) return;
+    const question = questionBefore(messages, index);
+    if (!question) return;
+    const cfg = replayConfigOf(entry);
+    const nextMode = cfg.mode === 'research' ? 'research' : 'chat';
+
+    if (options.some(o => o.id === cfg.model && o.configured)) setSelected(cfg.model);
+    setPreset(cfg.preset || DEFAULT_PRESET_ID);
+    setMode(nextMode);
+    setRoundtableOn(false);
+    clearError();
+    markRequestStart(startedAtRef);
+    setTtft(null);
+    void sendMessage({ text: question }, {
+      body: { model: cfg.model, preset: cfg.preset, mode: nextMode },
+    });
+  }
+
+  /**
    * exportSession(format)：点侧栏「导出 .md / .json」时触发（v3 产品化第 ④ 步）。
    *
    * 只做三件事：拼文件名 → 生成内容 → 交给 downloadText() 下载。
@@ -1254,6 +1357,17 @@ export default function Home() {
                       </ul>
                     </div>
                   )}
+
+                  {/* ③ 证据账本：和「引用资料」一样属于这条回答的依据，放在同一张卡片里。
+                      组件内部用 parseLedgerEvidence 清洗、verifyLedger 校验，
+                      老消息 / 圆桌消息 / 坏数据会自己返回 null，这里不用写条件。
+                      canReplay 用同一个 questionBefore() 判断前面有没有可重放的问题。 */}
+                  <EvidenceView
+                    raw={message.metadata?.evidence}
+                    canReplay={questionBefore(messages, i).length > 0}
+                    disabled={busy}
+                    onReplay={() => replayEvidence(message.metadata?.evidence, i)}
+                  />
                 </div>
 
               ) : (
@@ -1328,6 +1442,13 @@ export default function Home() {
                         ? `· 分工指派 ${message.metadata.roundtable.phases?.join(' → ') || '起草 → 审校 → 定稿'} · ${message.metadata.roundtable.turns ?? '—'} 道工序`
                         : `· 圆桌 ${message.metadata.roundtable.models?.length ?? '—'} 家 · ${message.metadata.roundtable.rounds ?? '—'} 轮 · ${message.metadata.roundtable.turns ?? '—'} 次发言`}
                     </span>
+                  )}
+
+                  {/* ③ 圆桌不走 /api/chat 的裁剪 / RAG / 工具链路，服务端不生成 evidence。
+                      明确写一句「不适用」，比留一块空白让人以为功能漏了更诚实，
+                      与「上下文预算预演」对圆桌的处理保持同一套做法。 */}
+                  {message.metadata?.roundtable && !message.metadata?.evidence && (
+                    <span className="opacity-60">· 圆桌消息不生成证据账本（该接口自行组装提示词）</span>
                   )}
                 </div>
               )}
