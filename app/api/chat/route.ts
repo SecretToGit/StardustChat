@@ -5,7 +5,7 @@
  *
  * 【这个文件是干什么的】
  * 浏览器把「整段对话 + 选了哪家厂商 + 角色预设 + 运行模式」POST 到这里，本文件负责：
- *   ① 校验请求与限流（同一 IP 60 秒内最多 10 次），再裁剪过长历史
+ *   ① 校验请求与限流（同一 IP 60 秒内最多 10 次），再裁剪过长历史（钉住的优先保留）
  *   ② 加载角色指令 / 研究模式指令，并检索本地知识库、把命中的资料拼进系统指令
  *   ③ 调用模型（选中厂商不可用时按注册表顺序自动降级），拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
@@ -58,6 +58,11 @@ import { retrieve } from '@/lib/retrieve';
 // 它是纯逻辑模块（不碰网络、不读环境变量），规则已由 tests/rate-limit.test.ts 验过。
 // 注意这里用项目统一的 @/ 别名（由 Next 编译），与测试文件里写 .ts 后缀是两回事。
 import { checkRateLimit } from '@/lib/rate-limit';
+// 上下文裁剪算法已抽到 lib/context.ts：纯函数、前后端可共用同一份。
+// 这里只 import 来用；界面上的「预算预演」也调同一份，
+// 这样显示的保留 / 丢弃条数才和服务端真发的完全一致。
+// isPinned 用来数「本次真正生效的钉住消息」，只写进响应头方便 DevTools 观察。
+import { truncate, isPinned } from '@/lib/context';
 
 
 export const maxDuration = 60;
@@ -99,44 +104,20 @@ const RESEARCH_INSTRUCTIONS = `
 `.trim();
 
 
-const MAX_CONTEXT_CHARS = 12_000;
-
-/** 把一条消息里的纯文本抽出来，用于估算长度（非文本片段不占预算） */
-function textOf(message: UIMessage) {
-  return message.parts
-    .map(part => (part.type === 'text' ? part.text : ''))
-    .join('');
-}
-
 /**
- * 从最新消息往回保留，超预算就停；并保证第一条不是孤立的 assistant 回复。
- *
- * 【budget 参数是干什么的】
- * 原来这里写死用 MAX_CONTEXT_CHARS（12000 字符）。改成可传参，默认还是 12000，
- * 所以现在的普通聊天完全不受影响。
- * 为什么现在就要留这个口子：以后做「多模型圆桌讨论」，多个 AI 的发言会拼成
- * 很长的历史，需要按「轮」而不是按字符保留，那时会传一个不同的预算进来。
- * 它不是空壳参数 —— 下面两处 if 真的在用 budget 做判断。
+ * 【上下文裁剪搬到哪去了】
+ * textOf() / truncate() / MAX_CONTEXT_CHARS 原来写在这里，现在搬到 lib/context.ts。
+ * 为什么搬：下一步要做「发送前的上下文预算预演」，界面必须和服务端
+ * 用同一份算法，否则预演出来的保留 / 丢弃条数会是假数字。
+ * 这个文件只在下面 ② 处调用 truncate(messages)，规则与搬迁前完全一致；
+ * 详细注释和边界测试见 lib/context.ts 与 tests/context.test.ts。
  */
-function truncate(messages: UIMessage[], budget = MAX_CONTEXT_CHARS) {
-  const kept: UIMessage[] = [];
-  let chars = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const next = chars + textOf(messages[i]).length;
-    if (next > budget && kept.length > 0) break;
-    kept.unshift(messages[i]);
-    chars = next;
-    if (next > budget) break;
-  }
-  while (kept.length > 0 && kept[0].role !== 'user') kept.shift();
-  return kept;
-}
 
 /**
  * lastUserText(messages)：倒序找出最后一条用户消息，取出其中的纯文本。
  * 为什么倒序：裁剪后的 context 末尾就是本轮问题，不拿几天前的旧问题去检索。
  * 为什么遍历 parts：AI SDK 7 里消息没有 .content，文本藏在 parts 里，
- * 写法和 page.tsx 的 textOf() 保持一致（只取 type === 'text' 的片段）。
+ * 写法和 lib/context.ts 的 textOf() 一致（只取 type === 'text' 的片段）。
  */
 function lastUserText(messages: UIMessage[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -291,12 +272,17 @@ export async function POST(req: Request) {
 
   // ② 裁剪历史。context 为空说明历史全是 assistant（异常数据），
   //    继续发给模型只会拿到一个看不懂的 400，直接在这里挡住。
+  //    「钉住历史」的标记就在每条消息的 metadata.pinned 里，
+  //    由 lib/context.ts 的 truncate() 自己识别并按上限生效，
+  //    所以本接口不需要新增请求体字段，也不必在这里做校验（防线在纯逻辑层）。
   const context = truncate(messages);
   if (context.length === 0) {
     recordBlocked('没有可发送的用户消息');
     return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
   }
   const dropped = messages.length - context.length;
+  // 真正生效的钉住条数：只写进响应头，方便在 DevTools / 命令行核对裁剪结果。
+  const pinnedKept = context.filter(isPinned).length;
   // v2 RAG ③：拿本轮问题去本地知识库检索，把命中的资料拼进系统指令。
   // 用 context 而不是原始 messages：context 已裁剪，末尾就是这一轮的问题。
   // loadChunks() 每次请求读一次小文件，成本可忽略；retrieve() 是纯计算，
@@ -320,6 +306,8 @@ export async function POST(req: Request) {
   const headers: Record<string, string> = {
     'X-Context-Kept': String(context.length),
     'X-Context-Dropped': String(dropped),
+    // 钉住：本次真正被保留下来的钉住消息条数，和预演面板显示的是同一套规则
+    'X-Context-Pinned': String(pinnedKept),
     // 方便在 DevTools / 命令行里直接看到这次命中了几块资料
     'X-Rag-Hits': String(hits.length),
     // 限流：本次之后这个窗口还剩几次，方便 DevTools 观察名额递减

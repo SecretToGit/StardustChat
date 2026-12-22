@@ -14,6 +14,11 @@
  * L4 又加了「多模型协作」：勾选多家模型，可选圆桌讨论（轮流发言再汇总）
  * 或分工指派（起草 → 审校 → 定稿）；界面按「轮次 / 工序 / 发言者」分组展示
  * （详见 components/roundtable.tsx）。
+ * 输入框上方还有「上下文预算预演」：发送前显示会保留 / 丢弃几条历史、
+ * 预算占用和粗略 token 数（详见 components/context-preview.tsx）。
+ * 它只做展示，不改 useChat 的 messages / status，也不新增请求。
+ * 每条消息可「钉住」：标记写进 message.metadata.pinned，随消息一起存本地、
+ * 一起发给服务端，裁剪时优先保留（上限见 lib/context.ts）。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -70,6 +75,9 @@ import { ToolCards } from '@/components/tool-card';
 // L4 圆桌视图：把一条助手消息里的多块「发言」按轮次 / 发言者分组显示。
 // 它和 ToolCards 一样只接收 parts，不碰 useChat 的状态。
 import { RoundtableView, extractTurns } from '@/components/roundtable';
+// 发送前的「上下文预算预演」面板：告诉用户哪几条历史会被丢掉。
+// 它和服务端共用 lib/context.ts 的同一份 truncate()，所以数字不是猜的。
+import { ContextPreview } from '@/components/context-preview';
 
 // 预设角色清单：PRESETS 是下拉框的选项，DEFAULT_PRESET_ID 是初始值。
 // route.ts 用的是同一份文件，保证前后端认的是同一批 id，不会写岔。
@@ -78,6 +86,9 @@ import { PRESETS, DEFAULT_PRESET_ID } from '@/lib/presets';
 // lib/roundtable.ts 是纯逻辑，不读环境变量、不碰 API key，
 // 前后端共用同一份上限，界面提示才不会和后端的校验对不上。
 import { MAX_MODELS, MIN_MODELS } from '@/lib/roundtable';
+// 钉住历史的两道上限，和服务端裁剪用的是同一份常量：
+// 界面据此禁用「钉住」按钮并写进预演说明，不会出现「界面让钉、后端不认」。
+import { MAX_PINNED_MESSAGES, PINNED_CHAR_LIMIT } from '@/lib/context';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -127,6 +138,14 @@ type ChatMetadata = {
   // 会按注册表顺序换一家，并在 finish 的 metadata 里记下「原本选的是谁」。
   // 老消息没有这个字段，靠可选问号继续兼容。
   fallbackFrom?: string;
+  /**
+   * 钉住历史：用户把这条消息标记为「裁剪时优先保留」。
+   * 为什么放在 metadata 而不是单独的请求体字段：它会随消息一起存进
+   * localStorage、一起发给服务端，切换会话和刷新都不会丢；
+   * 服务端 lib/context.ts 的 truncate() 直接读它，无需新增接口参数。
+   * 老消息没有这个字段即视为「未钉住」，带问号是为了兼容历史会话。
+   */
+  pinned?: boolean;
   round?: number;
   preset?: string;
   toolStats?: {
@@ -549,6 +568,14 @@ export default function Home() {
   const tooLong = input.length > MAX_INPUT_CHARS;
 
   /**
+   * pinCount：当前会话里被标记「钉住」的消息条数。
+   * 和 tooLong 一样是由已有状态算出来的派生值，不需要 useState，
+   * 所以绝不会出现「标记改了、计数没同步」的 bug。
+   * 用途：达到 MAX_PINNED_MESSAGES 时禁用新增钉住（取消永远可用）。
+   */
+  const pinCount = messages.filter(m => m.metadata?.pinned).length;
+
+  /**
    * sessionTotal（v3 ④）：整个会话的累计用量。
    * useMemo 让「消息没变」时复用上次结果；messages 每个字都在变（流式输出），
    * 所以依赖数组写 [messages]。消费它的地方只有侧栏那一小块，
@@ -796,6 +823,26 @@ export default function Home() {
     } catch {
       console.warn('复制失败：当前页面不在安全上下文，浏览器不允许访问剪贴板。');
     }
+  }
+
+  /**
+   * togglePin(message)：点消息上方的「钉住 / 取消钉住」时触发。
+   *
+   * 【为什么改 metadata 而不是另开一个 state 数组】
+   * 标记挂在消息自己身上，就会随 useChat 的 messages 一起：
+   *   ① 被现有「保存消息」副作用写进 localStorage（刷新不丢、切会话跟随）；
+   *   ② 被 DefaultChatTransport 原样发给服务端（不用新增请求体字段）。
+   * 若单独维护一个 pinnedIds 数组，这两件事都得自己再做一遍。
+   *
+   * setMessages 用函数式更新（prev => ...），避免拿到过期的 messages。
+   * metadata 用展开写法保留 usage / model / citations 等已有字段，
+   * 否则一点钉住就把这条回答的用量和引用资料抹掉了。
+   */
+  function togglePin(message: ChatUIMessage) {
+    if (busy) return;
+    setMessages(prev => prev.map(m => m.id === message.id
+      ? { ...m, metadata: { ...m.metadata, pinned: !m.metadata?.pinned } }
+      : m));
   }
 
   /**
@@ -1151,7 +1198,24 @@ export default function Home() {
           {messages.map((message, i) => (
 
             <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
-              <div className="mb-1 text-xs text-zinc-500">{message.role === 'user' ? '你' : '助手'}</div>
+              {/* 角色标签行 + 钉住操作。
+                  用户消息靠右、助手消息靠左：父级本来就有 text-right / text-left，
+                  这里给 flex 加条件 justify-end，让标签和按钮都贴着气泡那一侧。
+                  钉住标记写进 metadata.pinned，随消息一起存储 / 发送（见 togglePin）。 */}
+              <div className={`mb-1 flex items-center gap-2 text-xs text-zinc-500 ${message.role === 'user' ? 'justify-end' : ''}`}>
+                <span>{message.role === 'user' ? '你' : '助手'}</span>
+                {message.metadata?.pinned && (
+                  <span className="text-amber-600 dark:text-amber-400">已钉住</span>
+                )}
+                <button type="button" onClick={() => togglePin(message)}
+                  disabled={busy || (pinCount >= MAX_PINNED_MESSAGES && !message.metadata?.pinned)}
+                  title={pinCount >= MAX_PINNED_MESSAGES && !message.metadata?.pinned
+                    ? `最多钉住 ${MAX_PINNED_MESSAGES} 条，合计 ${PINNED_CHAR_LIMIT} 字符`
+                    : '钉住后，这条消息在上下文裁剪时会被优先保留'}
+                  className="hover:text-zinc-700 disabled:opacity-40 dark:hover:text-zinc-200">
+                  {message.metadata?.pinned ? '取消钉住' : '钉住'}
+                </button>
+              </div>
               {message.role === 'assistant' ? (
                 /* 助手：走 Markdown 渲染 —— 标题、列表、表格、代码块都会变成真正的样式，
                    代码块右上角还会浮现「复制」按钮（在 components/markdown.tsx 里实现） */
@@ -1289,6 +1353,14 @@ export default function Home() {
         {/* 输入框（v3 ③）：外层改成纵向排列，第一行是原来的「输入框 + 按钮」，
             第二行是字数提示。这样提示不会把发送按钮挤到下一行。 */}
         <form onSubmit={submit} className="flex flex-col gap-1">
+          {/* 上下文预算预演：放在输入框上方，点发送前就能看到「哪几条历史会被丢」。
+              draft 传当前输入的文字，组件会补一条「假想的本轮用户消息」再算，
+              这样「将发送 N 条」和服务端收到的 messages 结构一致。
+              disabled 的条件与 submit() 里改道 /api/roundtable 的条件完全相同：
+              真的会走圆桌时才隐藏预演，避免显示一份用不上的预算表。
+              它没有新增任何 state，也不参与发送流程。 */}
+          <ContextPreview messages={messages} draft={input}
+            disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
           <div className="flex gap-2">
             {/* aria-label 给读屏软件一个控件名：placeholder 在部分读屏里不会被当成名字。
                 min-w-0 防止窄屏时 input 把「发送」按钮挤出屏幕。
