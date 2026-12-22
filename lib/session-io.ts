@@ -202,3 +202,57 @@ export function cleanDraft(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.slice(0, MAX_DRAFT_CHARS);
 }
+
+// ── 长对话的锚点目录 ───────────────────────────────────────
+
+/** 目录里一项：DOM 锚点 id、显示文字、第几轮提问（从 1 开始） */
+export type Anchor = { id: string; label: string; round: number };
+
+/** 目录最多 100 项：再长的对话也不用渲染一整屏按钮 */
+export const MAX_ANCHORS = 100;
+/** 每项目录文字最多 24 字，超了用省略号，保证一行放得下 */
+export const ANCHOR_LABEL_CHARS = 24;
+
+/**
+ * anchorDomId(index)：一条消息在 DOM 里的锚点 id。
+ *
+ * 【为什么用下标而不是消息 id】导入的 .json 里 id 可能带空格、中文、引号，
+ * 直接拼进 HTML id 会让 getElementById 很难用；下标是纯数字，绝对安全。
+ * 同一个会话里 messages 的下标稳定，切回来还是指向同一条消息。
+ */
+export const anchorDomId = (index: number) => `stardust-anchor-${index}`;
+
+/**
+ * buildAnchors(messages)：把「每一轮用户提问」变成可点击的目录项。
+ *
+ * 【为什么只取 user 消息】目录是给人回头找「我刚才问了什么」用的，
+ * 助手回复跟着它那条提问一起看，单独列出来只会让目录翻倍。
+ *
+ * 【三轮清洗】
+ *   ① 只拼 type === 'text' 的片段，工具卡片 / 圆桌 data 片段不算正文；
+ *   ② 换行和多余空白压成一个空格，避免目录项被换行撑成好几行；
+ *   ③ 截断到 ANCHOR_LABEL_CHARS，纯空白则给「第 N 轮」兜底，
+ *      保证每个目录项都有文字、点了都能跳。
+ *
+ * 泛型 <M> 是为了能直接接 ChatUIMessage（带自定义 metadata 的 UIMessage），
+ * 调用方不用做类型断言；函数本身完全不读 metadata。
+ */
+export function buildAnchors<M>(messages: readonly UIMessage<M>[]): Anchor[] {
+  const out: Anchor[] = [];
+  let round = 0;
+  for (let i = 0; i < messages.length && out.length < MAX_ANCHORS; i++) {
+    const m = messages[i];
+    if (m.role !== 'user') continue;
+    round++;
+    const text = m.parts
+      .map(p => (p.type === 'text' ? p.text : ''))
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const label = text
+      ? text.slice(0, ANCHOR_LABEL_CHARS) + (text.length > ANCHOR_LABEL_CHARS ? '…' : '')
+      : `第 ${round} 轮`;
+    out.push({ id: anchorDomId(i), label, round });
+  }
+  return out;
+}

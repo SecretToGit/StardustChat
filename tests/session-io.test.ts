@@ -7,12 +7,17 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import type { UIMessage } from 'ai';
 import {
   parseSessionImport,
   cleanMessages,
   cleanSessionConfig,
   cleanDraft,
+  buildAnchors,
+  anchorDomId,
   type SessionConfig,
+  MAX_ANCHORS,
+  ANCHOR_LABEL_CHARS,
   MAX_DRAFT_CHARS,
   MAX_IMPORT_MESSAGES,
   MAX_IMPORT_TEXT_CHARS,
@@ -161,4 +166,41 @@ test('超长草稿截断到上限，恢复后由界面 tooLong 提示而不是�
   assert.equal(out.length, MAX_DRAFT_CHARS);
   // 8000 是输入上限，草稿上限更宽：超长内容能完整还给用户自己删
   assert.ok(MAX_DRAFT_CHARS > 8000);
+});
+
+// ── buildAnchors：长对话目录 ────────────────────────────────
+
+/** 造一条最小形状的假消息，只为测目录生成；类型断言不会进入运行时 */
+const fake = (role: string, text?: string) => ({
+  id: 'x', role, parts: text === undefined ? [] : [{ type: 'text', text }],
+}) as unknown as UIMessage;
+
+test('只取用户消息生成目录，轮数递增，id 落在消息真实下标上', () => {
+  const out = buildAnchors([
+    fake('user', '第一轮问题'), fake('assistant', '回答'), fake('user', '第二轮问题'),
+  ]);
+  assert.deepEqual(out, [
+    { id: anchorDomId(0), label: '第一轮问题', round: 1 },
+    { id: anchorDomId(2), label: '第二轮问题', round: 2 },
+  ]);
+});
+
+test('换行与多余空白压成一行，超长文字截断加省略号', () => {
+  const out = buildAnchors([fake('user', '  第一行\n\n  第二行   ')]);
+  assert.equal(out[0].label, '第一行 第二行');
+  const long = buildAnchors([fake('user', '字'.repeat(ANCHOR_LABEL_CHARS + 10))]);
+  assert.equal(long[0].label.length, ANCHOR_LABEL_CHARS + 1); // 文字 + 一个省略号
+  assert.ok(long[0].label.endsWith('…'));
+});
+
+test('没有正文的用户消息给「第 N 轮」兜底，目录项永远点得动', () => {
+  const out = buildAnchors([fake('user', '   '), fake('user')]);
+  assert.deepEqual(out.map(a => a.label), ['第 1 轮', '第 2 轮']);
+});
+
+test('最多 100 项目录，长对话不会渲染一整屏按钮', () => {
+  const many = Array.from({ length: MAX_ANCHORS + 20 }, () => fake('user', '问题'));
+  const out = buildAnchors(many);
+  assert.equal(out.length, MAX_ANCHORS);
+  assert.equal(out[MAX_ANCHORS - 1].id, anchorDomId(MAX_ANCHORS - 1));
 });

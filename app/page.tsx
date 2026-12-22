@@ -116,7 +116,10 @@ import { ConvergenceView } from '@/components/convergence';
 import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from '@/lib/convergence';
 // 「导入 .json」的白名单解析器：纯函数，不碰 key、不发请求，坏文件返回 null。
 // 界面只负责读文件与写 localStorage，数据清洗规则全部在 lib/session-io.ts。
-import { parseSessionImport, cleanSessionConfig, cleanDraft, type SessionConfig } from '@/lib/session-io';
+import {
+  parseSessionImport, cleanSessionConfig, cleanDraft, buildAnchors, anchorDomId,
+  type SessionConfig,
+} from '@/lib/session-io';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -690,6 +693,14 @@ export default function Home() {
   const pinCount = messages.filter(m => m.metadata?.pinned).length;
 
   /**
+   * anchors：长对话的目录项，由 messages 直接算出来的派生值。
+   * 和 pinCount 一样不需要 useState：消息一变目录自动跟着变，
+   * 切会话 / 导入 / 删除后也不会残留上一个会话的目录。
+   * 生成规则全部在 lib/session-io.ts 的 buildAnchors 里（纯函数、有单测）。
+   */
+  const anchors = buildAnchors(messages);
+
+  /**
    * sessionTotal（v3 ④）：整个会话的累计用量。
    * useMemo 让「消息没变」时复用上次结果；messages 每个字都在变（流式输出），
    * 所以依赖数组写 [messages]。消费它的地方只有侧栏那一小块，
@@ -903,6 +914,22 @@ export default function Home() {
     const el = listRef.current;
     if (!el) return;
     stickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }
+
+  /**
+   * jumpToAnchor(id)：点目录里的某一轮时，滚到那条消息。
+   *
+   * 【为什么先把 stickRef 设成 false】副作用 ⑥ 在 messages 变化时会把滚动条
+   * 拉回底部；用户正往上翻看历史时点目录，若 stickRef 还是 true，
+   * 下一次流式输出就会把他拽回底部，看不成历史。置 false 表示「暂时别跟随」，
+   * 之后 handleScroll 会根据用户实际滚到哪儿重新计算，不需要手动恢复。
+   *
+   * scrollIntoView 是浏览器原生 API：不发请求、不改状态，只动滚动条。
+   * block:'start' 让目标贴在可视区顶部；容器上的 scroll-mt-4 留出一点边距。
+   */
+  function jumpToAnchor(id: string) {
+    stickRef.current = false;
+    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   /**
@@ -1450,6 +1477,26 @@ export default function Home() {
           <h1 className="text-xl font-semibold">StardustChat</h1>
           {ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
         </header>
+        {/* 锚点目录：长对话里按「第几轮提问」快速回看。
+            用原生 <details> 折叠，展开状态由浏览器自己管，Home() 里不用加 state；
+            anchors 为空（新会话 / 只有助手消息）时整块不渲染，不占地方。
+            目录区限高并自己滚动，最多 100 项也不会把下面的消息区挤没。 */}
+        {anchors.length > 0 && (
+          <details className="rounded border px-3 py-2 text-xs">
+            <summary className="cursor-pointer text-zinc-500">
+              目录 · {anchors.length} 轮提问（点这里展开，点条目跳转）
+            </summary>
+            <div className="mt-2 flex max-h-28 flex-wrap gap-1 overflow-y-auto">
+              {anchors.map(a => (
+                <button key={a.id} type="button" onClick={() => jumpToAnchor(a.id)}
+                  title={a.label}
+                  className="rounded border px-2 py-1 text-left hover:bg-zinc-50 dark:hover:bg-zinc-800">
+                  {a.round}. {a.label}
+                </button>
+              ))}
+            </div>
+          </details>
+        )}
         <div ref={listRef} onScroll={handleScroll} role="log" aria-label="对话消息" aria-live="polite" className="min-h-0 flex-1 space-y-4 overflow-y-auto rounded border p-4">
           {/* 首屏引导（v3 产品化第 ① 步）。
               messages.length === 0 表示这个会话一条消息都没有，
@@ -1490,10 +1537,12 @@ export default function Home() {
               </div>
             </div>
           )}
-          {/* 第二个参数 i 是数组下标，用来判断「是不是最后一条」 */}
+          {/* 第二个参数 i 是数组下标，用来判断「是不是最后一条」。
+              下面 div 的 id 是目录跳转的落点（见 buildAnchors / jumpToAnchor）；
+              scroll-mt-4 让跳过去时目标不紧贴容器上沿，留一点呼吸空间。 */}
           {messages.map((message, i) => (
-
-            <div key={message.id} className={message.role === 'user' ? 'text-right' : 'text-left'}>
+            <div key={message.id} id={anchorDomId(i)}
+              className={`scroll-mt-4 ${message.role === 'user' ? 'text-right' : 'text-left'}`}>
               {/* 角色标签行 + 钉住操作。
                   用户消息靠右、助手消息靠左：父级本来就有 text-right / text-left，
                   这里给 flex 加条件 justify-end，让标签和按钮都贴着气泡那一侧。
