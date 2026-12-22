@@ -16,16 +16,25 @@
  *     ↓ 读取 .env.local 里的 DEEPSEEK_API_KEY，创建模型对象
  *   模型厂商的服务器
  *
- * 【为什么 key 只能放在服务端】
+ * 【早期为什么 key 只能放在服务端】
  * 浏览器里的一切（JS 代码、localStorage、网络请求）用户按 F12 都能看到。
- * 所以密钥只能写在 .env.local 里、由 Node.js 服务端读取：
+ * 所以「开发者预置、所有访客共用」的那类密钥只能写在 .env.local 里、由服务端读取：
  *   - 绝不能加 NEXT_PUBLIC_ 前缀（那会把它编译进浏览器代码）
  *   - 绝不能通过接口返回给前端
- *   - 绝不能存进 localStorage 再随请求发送
+ *
+ * 【BYOK 改造后的新约定（重要，别再按老注释理解）】
+ * 项目现在是「AI 壳」：要付费的服务都由用户自己提供密钥（见 /settings 与 lib/byok.ts）。
+ * 用户自己的 key 允许存本机 localStorage，并随 POST 请求发给自己的服务端，
+ * 因为「谁用谁付钱」本来就需要把它送到服务端才能调用厂商。
+ * 老红线换成下面这几条，服务端必须严格遵守：
+ *   - 用户传来的 key 只在本次 POST 的局部变量里存在，用完即弃；
+ *   - 绝不写日志、不进证据账本、不进响应头、不回显给前端、不进导出文件；
+ *   - /api/models 与 available() 仍然只回 id / label / configured，绝不回密钥；
+ *   - 环境变量里的 key 保留作兜底：没带 byok 的请求行为一字不变。
  *
  * 【红线】
  * 本文件只允许在服务端模块中被 import（也就是两个 route.ts）。
- * 带 'use client' 的组件里 import 它，会把密钥打包进浏览器。
+ * 带 'use client' 的组件里 import 它，会把厂商 SDK 与配置打包进浏览器。
  */
 
 // ── 依赖：各厂商官方提供的「工厂函数」────────────────────────
@@ -42,6 +51,9 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 // 算出「这次真正用哪个模型名」的纯函数：优先读环境变量，没配就用表里的保底名。
 // 单独放一个文件是为了能单测、也不把 @ai-sdk/* 拉进测试环境。
 import { resolveModelName } from '@/lib/model-env';
+// BYOK 纯逻辑层里定义的「用户覆盖配置」形状。只 import 类型（type），
+// 编译后这行会被完全擦掉，不会把任何代码带进本文件，也不涉及密钥读取。
+import type { ProviderOverride } from '@/lib/byok';
 
 /**
  * ModelId：所有支持的厂商代号，写成 TypeScript 的「联合类型」。
@@ -124,29 +136,46 @@ export function available() {
 }
 
 /**
- * resolveModel(id)：把一个厂商代号变成「可以直接交给 streamText 的模型对象」。
+ * resolveModel(id, override?)：把一个厂商代号变成「可以直接交给 streamText 的模型对象」。
  *
- * 参数 id：前端传来的字符串，例如 'deepseek'。
+ * 参数 id      ：前端传来的字符串，例如 'deepseek'，或 custom- 开头的自定义代号。
+ * 参数 override：可选，服务端从清洗后的 byok 请求体里取出的用户配置。
+ *                有 apiKey 就优先用用户的 key；有 baseURL 就走 OpenAI 兼容适配器；
+ *                有 model 就覆盖模型名。没传（老请求）时行为与改造前完全一致。
  * 返回  ：AI SDK 的 LanguageModel 对象（内部带着密钥，但不会往外传）。
- * 抛错  ：厂商代号不存在 / 该厂商没配 key / 兼容端点没配 baseURL。
+ * 抛错  ：厂商代号不存在 / 没配 key / 自定义端点缺地址或缺模型名。
  *
- * 四步走：① 查表 ② 校验环境变量确实存在 ③ 算出模型名（可由环境变量覆盖）
- *         ④ 按厂商创建对应的模型对象。
- * 密钥只在这一段被读取，之后就留在本文件的作用域内，不会出现在响应里。
+ * 四步走：① 查表 ② 取密钥 ③ 算模型名 ④ 按厂商创建模型对象。
+ * 密钥只在这一段被读取，之后留在本函数作用域内，不会出现在响应或日志里。
+ * override 也只是局部变量，绝不写到模块级缓存 —— 这是 BYOK 的新红线。
  */
-export function resolveModel(id: string) {
-  // ① 按代号在注册表里找那一项；找不到就直接报错，别让请求打到模型厂商去。
+export function resolveModel(id: string, override?: ProviderOverride | null) {
+  // 只有真的带了 apiKey 才算「有覆盖」，避免一份空配置把环境变量兜底挤掉。
+  const own = override?.apiKey ? override : null;
+
+  // ① 按代号在注册表里找那一项。
+  // 找不到时不再直接报错：用户自己新增的厂商本来就不在表里，
+  // 只要 override 里有地址 + 模型名，就按 OpenAI 兼容端点创建（万能适配器）。
+  // 这正是「设置页能加不同厂家」的落点，不需要为每家装一个 SDK 包。
   const entry = MODELS.find(m => m.id === id);
-  if (!entry) throw new Error(`未知厂商: ${id}`);
+  if (!entry) {
+    if (!own || !own.baseURL || !own.model) throw new Error(`未知厂商: ${id}`);
+    return createOpenAICompatible({ name: id, baseURL: own.baseURL, apiKey: own.apiKey })(own.model);
+  }
 
-  // ② 读取对应的环境变量。process.env 只在 Node.js 服务端存在。
-  const apiKey = process.env[entry.envKey];
-  if (!apiKey) throw new Error(`${entry.label} 未配置 API key`);
+  // ② 取密钥：用户自带优先，没有才回退环境变量（开发者预置的兜底）。
+  const apiKey = own?.apiKey || process.env[entry.envKey];
+  if (!apiKey) throw new Error(`${entry.label} 未配置 API key，请到设置页填写或在 .env.local 配置`);
 
-  // ③ 算出这次真正使用的模型名：
-  // 填了 modelEnv 就优先读那个环境变量，没填 / 值为空就用表里的保底名。
+  // ③ 算出这次真正使用的模型名：用户填的 > 环境变量 > 表里保底名。
   // 传 process.env 是「读取」而非「保存」，密钥仍然只留在本函数作用域内。
-  const modelName = resolveModelName(entry.modelEnv, entry.model, process.env);
+  const modelName = own?.model?.trim() || resolveModelName(entry.modelEnv, entry.model, process.env);
+
+  // ③.5 用户给内置厂商也填了地址 → 直接改走兼容端点（例如把 DeepSeek 换成中转站）。
+  // 放在 switch 之前，下面的官方 case 就不用各写一遍重复判断。
+  if (own?.baseURL) {
+    return createOpenAICompatible({ name: entry.id, baseURL: own.baseURL, apiKey })(modelName);
+  }
 
   // ④ 按厂商创建模型对象。各家的 provider 用法略有差异，所以分开写。
   switch (entry.id) {

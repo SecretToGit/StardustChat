@@ -47,6 +47,9 @@ const MAX_CONTENT_CHARS = 500;
  *
  * @param query       搜索关键词，由模型生成
  * @param maxResults  想拿几条结果，默认 5 条；内部会限制在 1~10 条
+ * @param apiKey      可选：用户在设置页自己填的 Tavily key（BYOK）。
+ *                    传了就优先用它；没传则回退 .env.local 里的 TAVILY_API_KEY。
+ *                    它只是局部变量，绝不写日志、绝不返回给前端。
  * @returns           裁剪后的搜索结果数组
  *
  * 这个函数只负责「调 API + 整理结果」，
@@ -55,6 +58,7 @@ const MAX_CONTENT_CHARS = 500;
 export async function webSearch(
   query: string,
   maxResults = 5,
+  apiKey?: string,
 ): Promise<WebSearchResult[]> {
   // ① 参数校验。模型可能生成空字符串或超长关键词，先在这里挡掉
   const q = query.trim();
@@ -64,10 +68,11 @@ export async function webSearch(
   // 把结果数限制在 1~10，避免模型一次要太多、既慢又费额度
   const limit = Math.min(Math.max(Math.trunc(maxResults), 1), 10);
 
-  // ② 读取密钥。只在这里读，绝不打印、绝不返回给前端
-  const apiKey = process.env.TAVILY_API_KEY;
-  if (!apiKey) {
-    throw new Error('Tavily 未配置 API key，请在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
+  // ② 读取密钥。BYOK 模式下优先用用户自己填的那把，没带才回退环境变量。
+  // 只在这里读，绝不打印、绝不返回给前端、绝不写日志。
+  const key = apiKey?.trim() || process.env.TAVILY_API_KEY;
+  if (!key) {
+    throw new Error('Tavily 未配置 API key，请到设置页填写，或在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
   }
 
   // ③ 发请求。AbortSignal.timeout 会在 10 秒后自动中止 fetch
@@ -77,7 +82,7 @@ export async function webSearch(
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
+        Authorization: `Bearer ${key}`,
       },
       body: JSON.stringify({
         query: q,

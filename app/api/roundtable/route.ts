@@ -49,6 +49,9 @@ import {
 } from 'ai';
 
 import { available, resolveModel } from '@/lib/models';
+// BYOK：清洗请求体里的用户配置、把自定义厂商合并进白名单、按家取覆盖配置与输出上限。
+// 和 /api/chat 用同一份纯函数，规则不会两边漂移；byok 同样只在 POST 局部变量里存在。
+import { cleanByokPayload, mergeProviderOptions, providerOverride, outputTokensFor } from '@/lib/byok';
 import { instructionsOf } from '@/lib/presets';
 import { checkRateLimit } from '@/lib/rate-limit';
 // 可观测性：和普通聊天共用一份进程内指标与结构化日志。
@@ -181,9 +184,13 @@ export async function POST(req: Request) {
   }
   const messages = Array.isArray(payload.messages) ? payload.messages as UIMessage[] : [];
 
-  // ② 校验配置：白名单只用 available() 里 configured 为 true 的那几家。
-  // 这样「选了没配 key 的厂商」在解析阶段就被挡下，不会走到 resolveModel 才发现。
-  const usable = available().filter(m => m.configured);
+  // ② 清洗 BYOK 配置并校验圆桌参数。
+  // 白名单 = 服务端 available() 合并「用户在设置页自己加/覆盖的厂商」后、
+  // configured 为 true 的那几家。同一份 merged 清单同时喂给下拉框、圆桌校验和 labels，
+  // 所以新加的厂商会**自动同步进圆桌候选**，不需要额外接口或注册表改动。
+  // 「选了没配 key 的厂商」在解析阶段就被挡下，不会走到 resolveModel 才发现。
+  const byok = cleanByokPayload(payload.byok);
+  const usable = mergeProviderOptions(available(), byok.providers).filter(m => m.configured);
   const parsed = parseRoundtable(payload, usable);
   if (!parsed.ok) {
     recordBlocked(parsed.error.slice(0, 120));
@@ -267,10 +274,12 @@ export async function POST(req: Request) {
           // 给这一位拼输入：本轮问题 + 上一场讨论 + 本场已完成的发言。
           const prompt = buildPrompt(question, [...history, ...completed]);
           const result = streamText({
-            model: resolveModel(plan.modelId),
+            // 只把「这一家」的覆盖配置传进去：有用户 key 就用用户的，否则走环境变量兜底。
+            model: resolveModel(plan.modelId, providerOverride(byok, plan.modelId)),
             instructions: instructionsFor(plan, instructionsOf(config.preset)),
             prompt,
-            maxOutputTokens: MAX_OUTPUT_TOKENS,
+            // 用户在设置页给这家单独设了输出上限就用它；没设仍用圆桌的保底值 1000。
+            maxOutputTokens: outputTokensFor(byok, plan.modelId) ?? MAX_OUTPUT_TOKENS,
             abortSignal: signal,
             // 刻意不传 tools：圆桌不联网、不花 Tavily 额度，
             // 也避免 N 家 × R 轮的搜索成本被放大。

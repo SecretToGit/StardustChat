@@ -71,8 +71,15 @@ import { checkRateLimit } from '@/lib/rate-limit';
 // 这样显示的保留 / 丢弃条数才和服务端真发的完全一致。
 // isPinned 用来数「本次真正生效的钉住消息」，只写进响应头方便 DevTools 观察。
 // textOf 用来给证据账本取每条上下文的纯文本（只算指纹，不写进账本）；
-// MAX_CONTEXT_CHARS 显式传给 truncate，账本记的就是同一个常量。
-import { truncate, isPinned, textOf, MAX_CONTEXT_CHARS } from '@/lib/context';
+// 上下文预算由 lib/byok.ts 的 contextBudgetFor 给出（默认仍是 MAX_CONTEXT_CHARS）。
+import { truncate, isPinned, textOf } from '@/lib/context';
+// BYOK：用户自带密钥的纯逻辑层。这里只 import 纯函数（零依赖、不碰浏览器），
+// 负责清洗请求体、合并厂商清单、按厂商取上下文预算与输出上限。
+// ⚠️ 洗出来的 byok 只放在 POST 的局部变量里，绝不写日志 / 账本 / 响应头。
+import {
+  cleanByokPayload, mergeProviderOptions, providerOverride,
+  contextBudgetFor, outputTokensFor, tavilyKeyFor,
+} from '@/lib/byok';
 // ③ 可复现会话：证据账本的生成规则（纯函数，不读 key、不发请求）。
 // 服务端负责「生成」，界面负责「展示与校验」，两边共用这一份。
 import { buildLedgerEntry } from '@/lib/ledger';
@@ -222,7 +229,9 @@ export async function POST(req: Request) {
 
 
   // mode 可选：不传就是普通聊天；只有明确传 research 才开启研究模式
-  let payload: { messages?: UIMessage[]; model?: string; preset?: string; mode?: string };
+  // byok?: unknown —— 用户在设置页自己填的厂商 / Tavily 配置，随请求发来。
+  // 类型写成 unknown 而不是具体形状：请求体不可信，必须交给 cleanByokPayload 洗过再用。
+  let payload: { messages?: UIMessage[]; model?: string; preset?: string; mode?: string; byok?: unknown };
 
   try {
     payload = await req.json();
@@ -232,6 +241,11 @@ export async function POST(req: Request) {
   }
   const messages = payload.messages ?? [];
   const model = payload.model ?? '';
+  // ①.5 清洗用户自带配置。得到的一定是合法形状，坏字段被丢掉而不是报错。
+  // 不带 byok 的老请求得到空配置，后面每一步都会走原来的环境变量兜底，行为零变化。
+  const byok = cleanByokPayload(payload.byok);
+  // 本次请求的 Tavily key（用户在设置页填的那把）；空串表示没带，工具内部会回退环境变量。
+  const tavilyKey = tavilyKeyFor(byok);
     // 没传就存空字符串，交给 instructionsOf 兜底成「通用助手」
   const preset = payload.preset ?? '';
   // 使用严格比较，避免任意字符串误开启研究模式
@@ -298,9 +312,10 @@ export async function POST(req: Request) {
   //    「钉住历史」的标记就在每条消息的 metadata.pinned 里，
   //    由 lib/context.ts 的 truncate() 自己识别并按上限生效，
   //    所以本接口不需要新增请求体字段，也不必在这里做校验（防线在纯逻辑层）。
-  // 把默认预算显式化再传进去：truncate 的默认值本来就是 MAX_CONTEXT_CHARS，
-  // 行为零变化，但账本记的 contextBudget 可以和这里引用同一个常量。
-  const contextBudget = MAX_CONTEXT_CHARS;
+  // 把预算显式化再传进去：没带 byok 时 contextBudgetFor 返回的值就是 MAX_CONTEXT_CHARS，
+  // 行为零变化；用户在设置页给这厂商单独设了上限，就用那个值。
+  // 账本记的 config.contextBudget 引用的也是这个变量，所以「实际生效值」和账本永远一致。
+  const contextBudget = contextBudgetFor(byok, model);
   const context = truncate(messages, contextBudget);
   if (context.length === 0) {
     recordBlocked('没有可发送的用户消息');
@@ -347,14 +362,16 @@ export async function POST(req: Request) {
   //    必须自己兜住 —— 切到没配 key 的厂商走的就是这里。
   //
   // 【降级怎么工作】
-  // available() 只给「配了 key」的厂商，pickModel 先试用户选的那家，
-  // 失败就按注册表顺序试下一家（最多 3 家，见 lib/fallback.ts）。
+  // available() 只给「服务端配了 key」的厂商；mergeProviderOptions 再把
+  // 用户在设置页自己加/覆盖的厂商合并进来（结果仍只有 id/label/configured，不含 key）。
+  // pickModel 先试用户选的那家，失败就按清单顺序试下一家（最多 3 家，见 lib/fallback.ts）。
   // 它本身是纯逻辑，真正创建模型对象由下面的回调完成；
-  // 回调把 resolveModel 抛的错翻成中文，失败时能直接回给用户。
-  const usable = available().filter(m => m.configured);
+  // providerOverride 只取「这一家」的覆盖配置传进去，绝不把整包 byok 交给 resolveModel，
+  // 回调再把 resolveModel 抛的错翻成中文，失败时能直接回给用户。
+  const usable = mergeProviderOptions(available(), byok.providers).filter(m => m.configured);
   const picked = pickModel(model, usable, id => {
     try {
-      return { ok: true, value: resolveModel(id) };
+      return { ok: true, value: resolveModel(id, providerOverride(byok, id)) };
     } catch (error) {
       return { ok: false, error: explainError(error) };
     }
@@ -389,6 +406,9 @@ export async function POST(req: Request) {
   // ⑤ 发起流式调用
     const result = streamText({
     model: modelInstance,
+    // 用户在设置页给这家设了最大输出 token 才传；没设时 outputTokensFor 返回 undefined，
+    // 与「不写这一行」完全等价，老链路行为一字不差（undefined 不会变成 0 或默认值）。
+    maxOutputTokens: outputTokensFor(byok, model),
     // 系统指令按顺序拼三段，用 filter(Boolean) 丢掉空段再 join：
     //   ① 角色预设（一定有） ② 研究模式指令（仅 research） ③ 知识库资料（仅命中时）
     // 写成数组拼接而不是嵌套三元，以后再加第四段不用重写整行。
@@ -432,7 +452,9 @@ export async function POST(req: Request) {
           }
 
           try {
-            const results = await webSearch(query, maxResults);
+            // 第三个参数是 BYOK 的 Tavily key（可能为空串，工具内部会回退环境变量）。
+            // 只在调用时传，不写进 stats / 账本 / 日志。
+            const results = await webSearch(query, maxResults, tavilyKey);
             // 搜索摘要也会进模型上下文，把它累计进去，前端才能展示成本来源
             stats.fetchedChars += results.reduce((sum, item) => sum + item.content.length, 0);
             return results;
@@ -476,7 +498,8 @@ export async function POST(req: Request) {
           }
 
           try {
-            const pages = await webFetch(urls, start);
+            // 和 webSearch 用同一把 BYOK key；缓存命中时工具内部不会再请求 Tavily。
+            const pages = await webFetch(urls, start, tavilyKey);
             // 每段最多 6000 字符，多次续读会累加；这里是成本的主要来源
             stats.fetchedChars += pages.reduce((sum, page) => sum + page.content.length, 0);
             return pages;

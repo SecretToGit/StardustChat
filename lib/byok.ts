@@ -304,10 +304,19 @@ export function byokForRequest(
   return { providers, tavilyApiKey: withTavily ? settings.tavilyApiKey : '' };
 }
 
-/** 从清洗后的请求体里取某家的覆盖配置；没有就返回 null（服务端走环境变量兜底） */
+/**
+ * settingFor：找这家「启用的」配置，不要求有 key。
+ * 和 providerOverride 的区别很重要：用户可能只想改上下文上限 / 输出上限，
+ * 沿用 .env.local 里那把旧 key，这时参数也必须照样生效。
+ */
+function settingFor(payload: ByokPayload, id: string): ProviderSetting | null {
+  return payload.providers.find(x => x.id === id && x.enabled) ?? null;
+}
+
+/** 从清洗后的请求体里取某家的覆盖配置（必须有用户自己的 key）；没有就返回 null，服务端走环境变量兜底 */
 export function providerOverride(payload: ByokPayload, id: string): ProviderOverride | null {
-  const p = payload.providers.find(x => x.id === id && x.enabled && Boolean(x.apiKey));
-  if (!p) return null;
+  const p = settingFor(payload, id);
+  if (!p || !p.apiKey) return null;
   return {
     apiKey: p.apiKey,
     baseURL: p.baseURL,
@@ -319,7 +328,7 @@ export function providerOverride(payload: ByokPayload, id: string): ProviderOver
 
 /** 这家的上下文预算；没配就用项目默认值（和 lib/context.ts 一致） */
 export function contextBudgetFor(payload: ByokPayload, id: string): number {
-  return providerOverride(payload, id)?.contextBudget || DEFAULT_CONTEXT_BUDGET;
+  return settingFor(payload, id)?.contextBudget || DEFAULT_CONTEXT_BUDGET;
 }
 
 /**
@@ -328,7 +337,7 @@ export function contextBudgetFor(payload: ByokPayload, id: string): number {
  * 传 undefined 与不传等价，保证老链路行为一字不差；只有用户主动设了才生效。
  */
 export function outputTokensFor(payload: ByokPayload, id: string): number | undefined {
-  const n = providerOverride(payload, id)?.maxOutputTokens ?? 0;
+  const n = settingFor(payload, id)?.maxOutputTokens ?? 0;
   return n > 0 ? n : undefined;
 }
 

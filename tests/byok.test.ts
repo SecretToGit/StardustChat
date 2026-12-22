@@ -202,10 +202,29 @@ test('服务端取值：某家的覆盖配置、上下文预算、输出上限�
   assert.equal(tavilyKeyFor(p), 'tvly-abc');
 });
 
-test('自定义厂商的 key 为空时，服务端按「没有覆盖」处理', () => {
+test('自定义厂商的 key 为空时：模型创建没有覆盖，但参数仍按用户设的生效', () => {
   const p = cleanByokPayload({ providers: [custom({ apiKey: '' })] });
   assert.equal(providerOverride(p, 'custom-my-llm'), null);
+  // 该厂商不会进清单（mergeProviderOptions 要求 key），所以预算暂时用不上，
+  // 但设置页保留骨架、用户补上 key 的那一刻就能直接按 20000 生效。
+  assert.equal(contextBudgetFor(p, 'custom-my-llm'), 20_000);
+  assert.equal(mergeProviderOptions([], p.providers).length, 0);
+});
+
+test('内置厂商只改参数、不填 key 时，参数照样生效且仍走环境变量兜底', () => {
+  const p = cleanByokPayload({
+    providers: [{ id: 'deepseek', label: 'DeepSeek', apiKey: '', baseURL: '', model: '', contextBudget: 8000, maxOutputTokens: 2048, enabled: true }],
+  });
+  assert.equal(providerOverride(p, 'deepseek'), null);   // 不该抢走环境变量的 key
+  assert.equal(contextBudgetFor(p, 'deepseek'), 8000);  // 但预算要用用户设的
+  assert.equal(outputTokensFor(p, 'deepseek'), 2048);
+});
+
+test('停用的配置不参与任何取值', () => {
+  const p = cleanByokPayload({ providers: [custom({ enabled: false })] });
+  assert.equal(providerOverride(p, 'custom-my-llm'), null);
   assert.equal(contextBudgetFor(p, 'custom-my-llm'), DEFAULT_CONTEXT_BUDGET);
+  assert.equal(outputTokensFor(p, 'custom-my-llm'), undefined);
 });
 
 // ── 设置导入 / 导出 ────────────────────────────────────────

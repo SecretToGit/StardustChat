@@ -234,6 +234,8 @@ async function requestContents(
  *
  * @param urls   模型给出的网址数组；也兼容只传一个字符串
  * @param start  本段起点，默认 0；必须是非负整数
+ * @param apiKey 可选：用户在设置页自己填的 Tavily key（BYOK）。
+ *               传了优先用，没传回退 .env.local 的 TAVILY_API_KEY；绝不写日志或返回前端。
  * @returns      每个网址的本段正文、全文长度、下一段起点
  *
  * 缓存策略：
@@ -245,6 +247,7 @@ async function requestContents(
 export async function webFetch(
   urls: string[],
   start = 0,
+  apiKey?: string,
 ): Promise<WebFetchResult[]> {
   if (!Number.isInteger(start) || start < 0) {
     throw new Error('正文起始位置必须是非负整数。');
@@ -272,12 +275,14 @@ export async function webFetch(
 
   // ④ 只请求未命中的网址。全部命中时完全跳过 Tavily
   if (missing.length > 0) {
-    const apiKey = process.env.TAVILY_API_KEY;
-    if (!apiKey) {
-      throw new Error('Tavily 未配置 API key，请在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
+    // BYOK：优先用用户设置页里的 key，没带才回退环境变量。
+    // 只在本次调用的局部变量里存在，不写缓存、不写日志、不返回前端。
+    const key = apiKey?.trim() || process.env.TAVILY_API_KEY;
+    if (!key) {
+      throw new Error('Tavily 未配置 API key，请到设置页填写，或在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
     }
 
-    const fetched = await requestContents(missing, apiKey);
+    const fetched = await requestContents(missing, key);
 
     for (const item of fetched) {
       const content = item.raw_content ?? '';
