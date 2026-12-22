@@ -644,7 +644,7 @@ export default function Home() {
   const [rtModels, setRtModels] = useState<string[]>([]);      // 勾选参与的模型代号
   // 讨论轮数只有 1 或 2（对应 lib/roundtable.ts 的 MAX_ROUNDS）。
   // 写成字面量联合而不是 number，才能直接放进 SessionConfig 存进会话配置里。
-  const [rtRounds, setRtRounds] = useState<1 | 2>(1);           // 仅 discuss 用
+  const [rtRounds, setRtRounds] = useState<number>(1);          // 仅 discuss 用；上限由设置页决定
   // L4-B：编排模式。discuss=圆桌讨论，pipeline=起草/审校/定稿分工指派。
   // 用字面量联合类型，写错模式名编辑器会直接标红。
   const [rtMode, setRtMode] = useState<'discuss' | 'pipeline'>('discuss');

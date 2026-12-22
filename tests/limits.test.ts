@@ -91,6 +91,14 @@ test('默认值与原常量一致：不改设置时行为一字不差', () => {
   assert.equal(limitDef('fetchCacheEntries').fallback, 20);
   assert.equal(limitDef('fetchCacheContentChars').fallback, 50_000);
   assert.equal(limitDef('chatOutputTokens').fallback, 0, '0 = 不覆盖，保持老链路');
+  assert.equal(limitDef('chatToolCallBudget').fallback, 6);
+  assert.equal(limitDef('researchToolCallBudget').fallback, 12);
+  assert.equal(limitDef('chatMaxSteps').fallback, 5);
+  assert.equal(limitDef('researchMaxSteps').fallback, 8);
+  assert.equal(limitDef('searchMaxResults').fallback, 10);
+  assert.equal(limitDef('maxImportTitleChars').fallback, 40);
+  assert.equal(limitDef('anchorLabelChars').fallback, 24);
+  assert.equal(limitDef('fetchCacheTtlMs').fallback, 600_000);
   assert.equal(limitDef('roundtableMaxModels').min, MIN_MODELS, '至少 2 家才叫讨论');
 });
 
@@ -161,7 +169,7 @@ test('limitGroups 覆盖全部登记项，且分组名不重复', () => {
 
 test('envLines 只给 server 级项生成行，值来自覆盖值', () => {
   const lines = envLines(cleanLimits({ rateMaxRequests: 30, contextBudget: 30_000 }));
-  assert.equal(lines.length, 4);
+  assert.equal(lines.length, 5);
   assert.ok(lines.includes('RATE_LIMIT_MAX_REQUESTS=30'));
   assert.ok(lines.includes('RATE_LIMIT_WINDOW_MS=60000'));
   assert.ok(lines.every(l => !l.includes('contextBudget')));

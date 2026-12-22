@@ -48,6 +48,10 @@ export const LIMIT_KEYS = [
   'fallbackTries',
   'pinnedMessages',
   'pinnedChars',
+  'chatToolCallBudget',
+  'researchToolCallBudget',
+  'chatMaxSteps',
+  'researchMaxSteps',
   // 多模型圆桌
   'roundtableOutputTokens',
   'roundtableMaxModels',
@@ -60,6 +64,7 @@ export const LIMIT_KEYS = [
   // 联网工具
   'searchTimeoutMs',
   'searchContentChars',
+  'searchMaxResults',
   'fetchTimeoutMs',
   'fetchContentChars',
   'fetchMaxUrls',
@@ -74,11 +79,14 @@ export const LIMIT_KEYS = [
   'maxImportMessages',
   'maxImportTextChars',
   'maxImportParts',
+  'maxImportTitleChars',
+  'anchorLabelChars',
   // 服务端全局（环境变量）
   'rateWindowMs',
   'rateMaxRequests',
   'fetchCacheEntries',
   'fetchCacheContentChars',
+  'fetchCacheTtlMs',
 ] as const;
 
 /** 由代号数组自动推导出的联合类型，写错一个字母编译期就会被拦下 */
@@ -162,6 +170,26 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     fallback: 6_000, min: 1_000, max: 100_000, unit: '字符', scope: 'request', envName: '',
     note: '和上面那条是双重防线，任一触顶就停止收集更早的钉住消息。',
   },
+  {
+    key: 'chatToolCallBudget', label: '普通聊天工具预算', group: GROUP_CHAT,
+    fallback: 6, min: 1, max: 50, unit: '次', scope: 'request', envName: '',
+    note: '一次请求里最多真正执行多少次工具（搜索 / 抓取）。步骤上限挡不住同一步里的并行调用，这道才管用。',
+  },
+  {
+    key: 'researchToolCallBudget', label: '深度模式工具预算', group: GROUP_CHAT,
+    fallback: 12, min: 1, max: 100, unit: '次', scope: 'request', envName: '',
+    note: '研究模式要查证多个要点，默认比普通聊天宽一倍。',
+  },
+  {
+    key: 'chatMaxSteps', label: '普通聊天最多几步', group: GROUP_CHAT,
+    fallback: 5, min: 1, max: 30, unit: '步', scope: 'request', envName: '',
+    note: 'streamText 的 stopWhen 步数：模型被反复调用几轮。账本会记本次真正生效的值。',
+  },
+  {
+    key: 'researchMaxSteps', label: '深度模式最多几步', group: GROUP_CHAT,
+    fallback: 8, min: 1, max: 50, unit: '步', scope: 'request', envName: '',
+    note: '多轮搜索与抓取需要更多轮模型调用。',
+  },
 
   // ── 多模型圆桌 ────────────────────────────────────────────
   {
@@ -231,6 +259,11 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     fallback: 5, min: 1, max: 20, unit: '个', scope: 'request', envName: '',
     note: '防止模型一口气给出几十个网址把搜索额度打光。',
   },
+  {
+    key: 'searchMaxResults', label: '搜索结果最多几条', group: GROUP_TOOLS,
+    fallback: 10, min: 1, max: 20, unit: '条', scope: 'request', envName: '',
+    note: '模型可以指定想拿几条结果，这里是把它的要求再夹一次的天花板。',
+  },
 
   // ── 收敛与账本 ────────────────────────────────────────────
   {
@@ -280,6 +313,16 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     fallback: 50, min: 5, max: 500, unit: '段', scope: 'client', envName: '',
     note: '一条 UIMessage 的 parts 数组长度上限。',
   },
+  {
+    key: 'maxImportTitleChars', label: '导入会话标题字数', group: GROUP_CLIENT,
+    fallback: 40, min: 10, max: 200, unit: '字符', scope: 'client', envName: '',
+    note: '导入 .json 时标题截到这么长，缺失则叫「导入会话」。',
+  },
+  {
+    key: 'anchorLabelChars', label: '目录项文字字数', group: GROUP_CLIENT,
+    fallback: 24, min: 8, max: 120, unit: '字符', scope: 'client', envName: '',
+    note: '锚点目录每项显示多少字，超了用省略号，保证一行放得下。',
+  },
 
   // ── 服务端全局（环境变量，不随请求体走）────────────────────
   {
@@ -305,6 +348,12 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     fallback: 50_000, min: 5_000, max: 500_000, unit: '字符', scope: 'server',
     envName: 'FETCH_CACHE_CONTENT_CHARS',
     note: '超过这个长度的网页不进缓存，避免内存被大页面占满。',
+  },
+  {
+    key: 'fetchCacheTtlMs', label: '网页抓取缓存有效期', group: GROUP_SERVER,
+    fallback: 600_000, min: 60_000, max: 86_400_000, unit: '毫秒', scope: 'server',
+    envName: 'FETCH_CACHE_TTL_MS',
+    note: '默认 10 分钟。太久容易读到过期网页，太短则省不了多少请求。',
   },
 ];
 

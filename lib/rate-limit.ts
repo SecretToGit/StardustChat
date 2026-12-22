@@ -38,26 +38,33 @@ const buckets = new Map<string, number[]>();
  * 【参数】key 是调用者标识（下一步从请求头取 IP 传入）；
  *   now 是当前毫秒时间，默认 Date.now() 方便调用；
  *   测试时传假时间，就能不 sleep 直接模拟「过了 60 秒」。
+ *   windowMs / maxRequests 是设置页可调的两项（服务端全局、由环境变量传入）。
+ *   默认值仍是上面两个常量，所以老调用、老测试行为一字不差。
  *
  * 【算法：滑动窗口】
- *   ① 丢掉所有距 now 已满 60 秒的旧时间戳
- *   ② 剩下 >= 10 条 → 挡下，且不记本次（否则会越等越久）
+ *   ① 丢掉所有距 now 已满一个窗口的旧时间戳
+ *   ② 剩下 >= maxRequests 条 → 挡下，且不记本次（否则会越等越久）
  *   ③ 否则记下本次，放行
  */
-export function checkRateLimit(key: string, now = Date.now()): RateLimitResult {
-  const timestamps = (buckets.get(key) ?? []).filter(t => now - t < WINDOW_MS);
+export function checkRateLimit(
+  key: string,
+  now = Date.now(),
+  windowMs = WINDOW_MS,
+  maxRequests = MAX_REQUESTS,
+): RateLimitResult {
+  const timestamps = (buckets.get(key) ?? []).filter(t => now - t < windowMs);
 
-  if (timestamps.length >= MAX_REQUESTS) {
-    // 最早那条满 60 秒时才空出一个名额，所以按它算等待时间
+  if (timestamps.length >= maxRequests) {
+    // 最早那条满一个窗口时才空出一个名额，所以按它算等待时间
     const oldest = timestamps[0] ?? now;
-    const retryAfter = Math.max(1, Math.ceil((oldest + WINDOW_MS - now) / 1000));
+    const retryAfter = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
     buckets.set(key, timestamps);   // 只存清理后的数组，不让内存一直涨
     return { allowed: false, remaining: 0, retryAfter };
   }
 
   timestamps.push(now);
   buckets.set(key, timestamps);
-  return { allowed: true, remaining: MAX_REQUESTS - timestamps.length, retryAfter: 0 };
+  return { allowed: true, remaining: maxRequests - timestamps.length, retryAfter: 0 };
 }
 
 /** 给测试用：让每个用例从干净状态开始，互不污染 */

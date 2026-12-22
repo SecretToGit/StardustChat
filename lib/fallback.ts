@@ -40,12 +40,19 @@ export type FallbackOption = { id: string; label: string };
  *   ① 先按 usable 原顺序去重（注册表顺序 = 优先级，前面的是官方主力）
  *   ② 用户选的那家排到第一位，其余保持原顺序跟在后面
  *   ③ 选的代号根本不在 usable 里（未配 key / 瞎传的 id）→ 从头开始试
- *   ④ 最多返回 MAX_FALLBACK_TRIES 家：一次请求最多创建 3 次模型对象，
+ *   ④ 最多返回 maxTries 家：一次请求最多创建 3 次模型对象，
  *      避免「6 家全挂」时把错误排查拖成一长串无用尝试
  *
  * 全部在数组上做纯计算，不改动传进来的 usable。
+ *
+ * 【设置页可调】maxTries 默认就是 MAX_FALLBACK_TRIES，
+ * /api/chat 会从限制注册表取用户设的值传进来；本文件依旧零 import。
  */
-export function fallbackChain(requested: string, usable: FallbackOption[]): FallbackOption[] {
+export function fallbackChain(
+  requested: string,
+  usable: FallbackOption[],
+  maxTries = MAX_FALLBACK_TRIES,
+): FallbackOption[] {
   const seen = new Set<string>();
   const order = usable.filter(u => {
     if (seen.has(u.id)) return false;
@@ -58,7 +65,7 @@ export function fallbackChain(requested: string, usable: FallbackOption[]): Fall
     ? order
     : [order[idx], ...order.slice(0, idx), ...order.slice(idx + 1)];
 
-  return chain.slice(0, MAX_FALLBACK_TRIES);
+  return chain.slice(0, maxTries);
 }
 
 /** tryResolve 的结果：要么拿到模型对象（泛型 T），要么拿到一句中文错误 */
@@ -90,8 +97,9 @@ export function pickModel<T>(
   requested: string,
   usable: FallbackOption[],
   tryResolve: (id: string) => ResolveOutcome<T>,
+  maxTries = MAX_FALLBACK_TRIES,
 ): PickResult<T> {
-  const chain = fallbackChain(requested, usable);
+  const chain = fallbackChain(requested, usable, maxTries);
   if (chain.length === 0) {
     return { ok: false, error: '没有任何已配置 API key 的厂商。', attempts: 0 };
   }

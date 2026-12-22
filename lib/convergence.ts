@@ -150,8 +150,8 @@ function checklistOf(text: string): string {
  * clampClaim(text)：单条文本上限 + 去掉可能混进来的竖线残留。
  * 截断而不是整条丢弃：宁可显示半句，也别因为一条超长就把整份矩阵弄没。
  */
-function clampClaim(text: string): string {
-  return text.replace(/\|/g, ' ').trim().slice(0, MAX_CLAIM_CHARS);
+function clampClaim(text: string, maxChars = MAX_CLAIM_CHARS): string {
+  return text.replace(/\|/g, ' ').trim().slice(0, maxChars);
 }
 
 // ── 核心解析 ────────────────────────────────────────────────
@@ -173,6 +173,8 @@ function clampClaim(text: string): string {
 export function parseConvergence(
   summaryText: string,
   participants: string[],
+  maxItems = MAX_CONVERGENCE_ITEMS,
+  claimChars = MAX_CLAIM_CHARS,
 ): ConvergenceReport | null {
   if (typeof summaryText !== 'string' || !summaryText.includes(CONVERGENCE_MARKER)) return null;
   const known = new Set(participants);
@@ -181,7 +183,7 @@ export function parseConvergence(
   const seen = new Set<string>();
 
   for (const rawLine of checklistOf(summaryText).split(/\r?\n/)) {
-    if (items.length >= MAX_CONVERGENCE_ITEMS) break;
+    if (items.length >= maxItems) break;
     const line = cleanLine(rawLine);
     if (!line) continue;
     // 用半角竖线切分；全角竖线也顺手兼容（模型常把标点写成全角）
@@ -189,7 +191,7 @@ export function parseConvergence(
     const tag = parts[0];
 
     if (tag === CONSENSUS_TAG || tag === PENDING_TAG) {
-      const claim = clampClaim(parts[1] ?? '');
+      const claim = clampClaim(parts[1] ?? '', claimChars);
       if (!claim || parts.length < 2) continue;
       const key = `${tag}:${claim}`;
       if (seen.has(key)) continue;
@@ -199,7 +201,7 @@ export function parseConvergence(
     }
 
     if (tag === DIVERGENCE_TAG) {
-      const topic = clampClaim(parts[1] ?? '');
+      const topic = clampClaim(parts[1] ?? '', claimChars);
       if (!topic || parts.length < 4) continue;
       // 甲方先收，乙方再剔除与甲方重复的，保证一家只有一个立场
       const a = splitNames(parts[2] ?? '').filter(n => known.has(n));
@@ -276,6 +278,8 @@ function assemble(
 export function convergenceFromTurns(
   turns: RoundtableTurn[],
   participants?: string[],
+  maxItems = MAX_CONVERGENCE_ITEMS,
+  claimChars = MAX_CLAIM_CHARS,
 ): ConvergenceReport | null {
   const discuss = turns.filter(t => t.stage !== 'summary');
   const names = participants?.length
@@ -284,7 +288,7 @@ export function convergenceFromTurns(
   const summary = turns.find(t => t.stage === 'summary' && t.status === 'done' && t.text.trim());
   if (!summary) return null;
 
-  const parsed = parseConvergence(summary.text, names);
+  const parsed = parseConvergence(summary.text, names, maxItems, claimChars);
   if (!parsed) return null;
 
   const rounds = discuss.length ? Math.max(...discuss.map(t => t.round)) : 0;

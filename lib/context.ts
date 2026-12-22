@@ -80,14 +80,18 @@ export function isPinned(message: UIMessage): boolean {
  * 于是较新的钉住优先，更早的标记自动失效。
  * 这是服务端也走的一道防线，客户端伪造再多 pinned 也撑不爆上下文。
  */
-function pinnedIdsOf(messages: UIMessage[]): Set<string> {
+function pinnedIdsOf(
+  messages: UIMessage[],
+  maxMessages = MAX_PINNED_MESSAGES,
+  charLimit = PINNED_CHAR_LIMIT,
+): Set<string> {
   const ids = new Set<string>();
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!isPinned(m)) continue;
     const len = textOf(m).length;
-    if (ids.size >= MAX_PINNED_MESSAGES || chars + len > PINNED_CHAR_LIMIT) break;
+    if (ids.size >= maxMessages || chars + len > charLimit) break;
     ids.add(m.id);
     chars += len;
   }
@@ -122,8 +126,13 @@ function pinnedIdsOf(messages: UIMessage[]): Set<string> {
  * kept.length > 0 这个条件，保证「最新一条哪怕自己就超预算」也至少被保留一次
  * （否则会返回空数组，什么都发不出去）。随后的 break 立刻停，不再往回装。
  */
-export function truncate(messages: UIMessage[], budget = MAX_CONTEXT_CHARS): UIMessage[] {
-  const pinned = pinnedIdsOf(messages);
+export function truncate(
+  messages: UIMessage[],
+  budget = MAX_CONTEXT_CHARS,
+  maxPinned = MAX_PINNED_MESSAGES,
+  pinnedChars = PINNED_CHAR_LIMIT,
+): UIMessage[] {
+  const pinned = pinnedIdsOf(messages, maxPinned, pinnedChars);
   const kept: UIMessage[] = [];
   let chars = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -183,8 +192,13 @@ export function estimateTokens(chars: number): number {
  * truncate() 只是从原数组里挑元素、没有克隆对象，
  * 所以用「对象是不是同一个」比较最准，也不依赖消息 id 是否唯一。
  */
-export function previewContext(messages: UIMessage[], budget = MAX_CONTEXT_CHARS): ContextPreview {
-  const kept = truncate(messages, budget);
+export function previewContext(
+  messages: UIMessage[],
+  budget = MAX_CONTEXT_CHARS,
+  maxPinned = MAX_PINNED_MESSAGES,
+  pinnedChars = PINNED_CHAR_LIMIT,
+): ContextPreview {
+  const kept = truncate(messages, budget, maxPinned, pinnedChars);
   const dropped = messages.filter(m => !kept.includes(m));
   const keptChars = kept.reduce((sum, m) => sum + textOf(m).length, 0);
   const droppedChars = dropped.reduce((sum, m) => sum + textOf(m).length, 0);

@@ -37,7 +37,17 @@
  * 【零基础提示】
  * 下面大量出现的 `raw: unknown` 意思是「来源不可信、什么类型都有可能」，
  * 所以每个函数第一步都是先判类型，再取值 —— 这就是「白名单清洗」。
+ *
+ * 【和 lib/limits.ts 的关系】
+ * 整份设置里还有一组「数值限制」（上下文预算、圆桌轮数、超时、限流……），
+ * 登记在 lib/limits.ts 的注册表里。这里只负责把它们**带着走**：
+ * 存 localStorage 时一起存、发请求时一起发、导出导入时一起洗，
+ * 具体该用哪个数由 limitOf() 在各处现取，本文件不重复写一套默认值。
  */
+// 这里用相对路径 + .ts 后缀，而不是项目里常见的 '@/lib/limits'：
+// 本文件会被 node --test --experimental-strip-types 直接执行，那一层不认 '@/' 别名。
+// tsconfig 开了 allowImportingTsExtensions，Next 的 bundler 解析同样没问题。
+import { cleanLimits, limitOf, type LimitOverrides } from './limits.ts';
 
 // ── 一组上限常量 ────────────────────────────────────────────
 // 为什么要有上限：localStorage 和请求体都可能有坏数据或被人手改坏，
@@ -96,17 +106,24 @@ export type ProviderSetting = {
   enabled: boolean;
 };
 
-/** UserSettings：整份设置。字段刻意只有两个，方便存 localStorage 与导出 */
+/**
+ * UserSettings：整份设置。字段刻意很少，方便存 localStorage 与导出。
+ * limits 是「数值限制」的覆盖值（只存与默认值不同的项），详见 lib/limits.ts。
+ * 它不含任何密钥，所以脱敏导出时照样保留。
+ */
 export type UserSettings = {
   providers: ProviderSetting[];
   /** Tavily 的 key，联网搜索 webSearch 与网页抓取 webFetch 共用一把 */
   tavilyApiKey: string;
+  /** 用户在设置页调过的限制值；空对象 = 全用默认 */
+  limits: LimitOverrides;
 };
 
-/** ByokPayload：随一次 POST 请求带过去的最小配置。形状是 UserSettings 的子集 */
+/** ByokPayload：随一次 POST 请求带过去的最小配置。形状与 UserSettings 一致 */
 export type ByokPayload = {
   providers: ProviderSetting[];
   tavilyApiKey: string;
+  limits: LimitOverrides;
 };
 
 /** 服务端清单项：和 /api/models 的 available() 返回形状完全一致 */
@@ -226,7 +243,13 @@ export function cleanSettings(raw: unknown): UserSettings {
     seen.add(p.id);
     providers.push(p);
   }
-  return { providers, tavilyApiKey: cleanText(o.tavilyApiKey, MAX_API_KEY_CHARS) };
+  // limits 走注册表自己的清洗函数：只认登记的代号、夹到该项的允许区间，
+  // 等于默认值的项不存。坏数据在这里就被丢掉，服务端拿到的必是可信形状。
+  return {
+    providers,
+    tavilyApiKey: cleanText(o.tavilyApiKey, MAX_API_KEY_CHARS),
+    limits: cleanLimits(o.limits),
+  };
 }
 
 /**
@@ -239,6 +262,7 @@ export function cleanByokPayload(raw: unknown): ByokPayload {
   return {
     providers: s.providers.slice(0, MAX_REQUEST_PROVIDERS),
     tavilyApiKey: s.tavilyApiKey,
+    limits: s.limits,
   };
 }
 
@@ -301,7 +325,13 @@ export function byokForRequest(
     .filter(p => p.enabled && Boolean(p.apiKey) && wanted.has(p.id))
     .slice(0, MAX_REQUEST_PROVIDERS)
     .map(p => ({ ...p }));
-  return { providers, tavilyApiKey: withTavily ? settings.tavilyApiKey : '' };
+  // limits 不含密钥，也不随厂商数量变化，整份带过去即可；
+  // 真正夹范围的动作在服务端 limitOf() 里再做一次，双保险。
+  return {
+    providers,
+    tavilyApiKey: withTavily ? settings.tavilyApiKey : '',
+    limits: cleanLimits(settings.limits),
+  };
 }
 
 /**
@@ -326,9 +356,13 @@ export function providerOverride(payload: ByokPayload, id: string): ProviderOver
   };
 }
 
-/** 这家的上下文预算；没配就用项目默认值（和 lib/context.ts 一致） */
+/**
+ * 这家的上下文预算；没单独配就用「全局默认值」（设置页可调）。
+ * 优先级：这家的 contextBudget > 请求体 limits.contextBudget > 注册表默认值。
+ * 用 limitOf 而不是直接读 payload.limits，是为了再夹一次范围，防止伪造请求体。
+ */
 export function contextBudgetFor(payload: ByokPayload, id: string): number {
-  return settingFor(payload, id)?.contextBudget || DEFAULT_CONTEXT_BUDGET;
+  return settingFor(payload, id)?.contextBudget || limitOf(payload.limits, 'contextBudget');
 }
 
 /**
@@ -353,7 +387,7 @@ export function tavilyKeyFor(payload: ByokPayload): string {
  * 这里直接用整份已清洗的设置查，和 cleanByokPayload 后的服务端口径一致。
  */
 export function budgetOfSettings(settings: UserSettings, id: string): number {
-  return contextBudgetFor({ providers: settings.providers, tavilyApiKey: '' }, id);
+  return contextBudgetFor({ providers: settings.providers, tavilyApiKey: '', limits: settings.limits }, id);
 }
 
 // ── 设置的导入 / 导出 ───────────────────────────────────────
@@ -370,6 +404,7 @@ export function exportSettings(settings: UserSettings, withKeys: boolean, now = 
     : {
         providers: settings.providers.map(p => ({ ...p, apiKey: '' })),
         tavilyApiKey: '',
+        limits: settings.limits,   // 限制值不是密钥，脱敏导出照样带走
       };
   return JSON.stringify({
     app: 'StardustChat',

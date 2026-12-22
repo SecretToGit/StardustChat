@@ -50,15 +50,22 @@ const MAX_CONTENT_CHARS = 500;
  * @param apiKey      可选：用户在设置页自己填的 Tavily key（BYOK）。
  *                    传了就优先用它；没传则回退 .env.local 里的 TAVILY_API_KEY。
  *                    它只是局部变量，绝不写日志、绝不返回给前端。
+ * @param timeoutMs   可选：设置页可调的超时，默认仍是 10 秒
+ * @param contentChars 可选：设置页可调的每条结果正文长度，默认仍是 500 字
+ * @param resultsCap  可选：设置页可调的结果条数天花板，默认仍是 10 条
  * @returns           裁剪后的搜索结果数组
  *
  * 这个函数只负责「调 API + 整理结果」，
  * 不负责决定什么时候调——那是模型和 route.ts 的工作。
+ * 可调参数刻意用「普通数值 + 默认值」，不 import 注册表，保持本文件零依赖。
  */
 export async function webSearch(
   query: string,
   maxResults = 5,
   apiKey?: string,
+  timeoutMs = TIMEOUT_MS,
+  contentChars = MAX_CONTENT_CHARS,
+  resultsCap = 10,
 ): Promise<WebSearchResult[]> {
   // ① 参数校验。模型可能生成空字符串或超长关键词，先在这里挡掉
   const q = query.trim();
@@ -66,7 +73,7 @@ export async function webSearch(
   if (q.length > 500) throw new Error('搜索关键词过长，请缩短到 500 字以内。');
 
   // 把结果数限制在 1~10，避免模型一次要太多、既慢又费额度
-  const limit = Math.min(Math.max(Math.trunc(maxResults), 1), 10);
+  const limit = Math.min(Math.max(Math.trunc(maxResults), 1), resultsCap);
 
   // ② 读取密钥。BYOK 模式下优先用用户自己填的那把，没带才回退环境变量。
   // 只在这里读，绝不打印、绝不返回给前端、绝不写日志。
@@ -91,7 +98,7 @@ export async function webSearch(
         include_answer: false,
         include_raw_content: false,
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     // 超时和断网分开提示，方便用户判断该重试还是检查网络
@@ -115,7 +122,7 @@ export async function webSearch(
   return results.slice(0, limit).map(item => ({
     title: item.title,
     url: item.url,
-    content: item.content.slice(0, MAX_CONTENT_CHARS),
+    content: item.content.slice(0, contentChars),
     score: item.score,
   }));
 }

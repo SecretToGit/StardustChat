@@ -76,14 +76,19 @@ const MAX_CONTENT_CHARS = 6_000;
 
 /** 一次最多抓几个网页。模型一次要太多会慢，也浪费额度 */
 const MAX_URLS = 5;
-/** 缓存有效期：10 分钟。太久容易读到过期网页，太短则省不了多少请求 */
-const CACHE_TTL_MS = 10 * 60 * 1000;
 
-/** 最多缓存 20 个网页，防止服务运行久了内存无限增长 */
-const MAX_CACHE_ENTRIES = 20;
+/**
+ * 缓存容量 / 有效期这三项是「服务端全局」级：不随请求体走（否则任何人都能把缓存撑大），
+ * 由部署者通过环境变量调整，设置页会生成可复制的环境变量文本。
+ * serverLimitFromEnv 在没配、写错、越界时都回退到注册表里的默认值
+ * 20 条 / 50000 字符 / 10 分钟。
+ * 用相对路径 + .ts 后缀是为了让本文件在被 node:test 直接引用时也能解析。
+ */
+import { serverLimitFromEnv } from '../limits.ts';
 
-/** 超过 50000 字符的超大页面不缓存，避免少数页面占满内存 */
-const MAX_CACHE_CONTENT_CHARS = 50_000;
+const CACHE_MAX_ENTRIES = serverLimitFromEnv('fetchCacheEntries', process.env);
+const CACHE_MAX_CONTENT_CHARS = serverLimitFromEnv('fetchCacheContentChars', process.env);
+const CACHE_TTL_MS = serverLimitFromEnv('fetchCacheTtlMs', process.env);
 
 /** 缓存条目：完整正文 + 写入时间。正文必须是全文，不能只缓存第一段 */
 type CacheEntry = {
@@ -113,11 +118,11 @@ function readCache(url: string): string | null {
 
 /** 写入缓存；超长页面和超过容量时按需跳过或淘汰最早写入的条目 */
 function writeCache(url: string, content: string) {
-  if (content.length > MAX_CACHE_CONTENT_CHARS) return;
+  if (content.length > CACHE_MAX_CONTENT_CHARS) return;
 
   // 如果缓存已满，先淘汰最早写入的一条。
   // Map 按插入顺序迭代，所以第一个 key 就是最早写入的。
-  if (!pageCache.has(url) && pageCache.size >= MAX_CACHE_ENTRIES) {
+  if (!pageCache.has(url) && pageCache.size >= CACHE_MAX_ENTRIES) {
     const oldestKey = pageCache.keys().next().value;
     if (oldestKey !== undefined) pageCache.delete(oldestKey);
   }
@@ -186,6 +191,7 @@ function assertSafeUrl(value: string) {
 async function requestContents(
   urls: string[],
   apiKey: string,
+  timeoutMs = TIMEOUT_MS,
 ): Promise<ExtractResult[]> {
   let response: Response;
 
@@ -201,7 +207,7 @@ async function requestContents(
         extract_depth: 'basic',
         include_images: false,
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     if (
@@ -248,6 +254,9 @@ export async function webFetch(
   urls: string[],
   start = 0,
   apiKey?: string,
+  timeoutMs = TIMEOUT_MS,
+  contentChars = MAX_CONTENT_CHARS,
+  maxUrls = MAX_URLS,
 ): Promise<WebFetchResult[]> {
   if (!Number.isInteger(start) || start < 0) {
     throw new Error('正文起始位置必须是非负整数。');
@@ -256,8 +265,8 @@ export async function webFetch(
   // ① 兼容单个 URL，并校验数量
   const input = Array.isArray(urls) ? urls : [urls];
   if (input.length === 0) throw new Error('至少需要一个网页地址。');
-  if (input.length > MAX_URLS) {
-    throw new Error(`一次最多抓取 ${MAX_URLS} 个网页。`);
+  if (input.length > maxUrls) {
+    throw new Error(`一次最多抓取 ${maxUrls} 个网页。`);
   }
 
   // ② 去重、规范化 URL；重复网址只处理一次
@@ -282,7 +291,7 @@ export async function webFetch(
       throw new Error('Tavily 未配置 API key，请到设置页填写，或在 .env.local 设置 TAVILY_API_KEY 后重启服务。');
     }
 
-    const fetched = await requestContents(missing, key);
+    const fetched = await requestContents(missing, key, timeoutMs);
 
     for (const item of fetched) {
       const content = item.raw_content ?? '';
@@ -299,7 +308,7 @@ export async function webFetch(
       return null;
     }
 
-    const content = fullContent.slice(start, start + MAX_CONTENT_CHARS);
+    const content = fullContent.slice(start, start + contentChars);
     const nextStart = start + content.length < fullContent.length
       ? start + content.length
       : null;

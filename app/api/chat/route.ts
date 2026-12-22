@@ -80,6 +80,9 @@ import {
   cleanByokPayload, mergeProviderOptions, providerOverride,
   contextBudgetFor, outputTokensFor, tavilyKeyFor,
 } from '@/lib/byok';
+// 限制注册表：limitOf 按「本次请求带的用户设置」取一个数，没设就回退默认值；
+// serverLimitFromEnv 只用于「服务端全局」那几项（限流），从环境变量读、不随请求体走。
+import { limitOf, serverLimitFromEnv } from '@/lib/limits';
 // ③ 可复现会话：证据账本的生成规则（纯函数，不读 key、不发请求）。
 // 服务端负责「生成」，界面负责「展示与校验」，两边共用这一份。
 import { buildLedgerEntry } from '@/lib/ledger';
@@ -90,21 +93,15 @@ export const maxDuration = 60;
 /** 普通聊天超时：给用户快速反馈，不让异常请求一直挂着 */
 const TIMEOUT_MS = 25_000;
 
-/** 研究模式超时：多轮搜索和抓取更慢，预留 55 秒 */
-const RESEARCH_TIMEOUT_MS = 55_000;
 /**
- * 一次请求最多允许「真正执行」多少次工具。
+ * 研究模式超时、工具预算、步数上限等默认值，现在统一登记在 lib/limits.ts，
+ * 由 limitOf(byok.limits, '...') 在本次请求里取（设置页可调）。
+ * 这里只保留 TIMEOUT_MS 一个常量，因为它要给下面的 explain() 当默认参数。
  *
- * 为什么需要它：stopWhen 里的 stepCountIs() 限制的是「步骤」（模型被调用了几轮），
- * 而同一步里模型可以一次性并行发多个工具调用。
- * 实测研究模式出现过 7 步 / 9 次工具调用 / 63770 tokens，
- * 说明步骤上限挡不住成本，必须按「执行次数」再卡一道。
- *
- * 普通聊天给 6 次（通常 1~2 次搜索就够），研究模式给 12 次（要查证多个要点）。
- * 这两个数是保守起点，后面结合实测再调整即可。
+ * 为什么「工具预算」不能被 stepCountIs() 代替：stopWhen 限制的是「模型被调用了几轮」，
+ * 而同一步里模型可以并行发多个工具调用，实测出现过 7 步 / 9 次工具调用，
+ * 所以必须按「真正执行次数」再卡一道。
  */
-const TOOL_CALL_BUDGET = 6;
-const RESEARCH_TOOL_CALL_BUDGET = 12;
 
 /**
  * 研究模式指令。
@@ -207,9 +204,11 @@ export async function POST(req: Request) {
   const forwarded = req.headers.get('x-forwarded-for');
   const ip = forwarded?.split(',')[0]?.trim() || 'local';
 
-  // 不传第二个参数 now，生产环境就用真实的 Date.now()。
-  // 测试里传假时间是为了不 sleep，那是测试文件的写法，别照搬到这里。
-  const limit = checkRateLimit(ip);
+  // 窗口长度与次数属于「服务端全局」级：从环境变量读，没配就用注册表默认值
+  // 60 秒 / 10 次。它们刻意不随请求体走 —— 否则任何人都能构造请求把自己的限流放大。
+  const rateWindowMs = serverLimitFromEnv('rateWindowMs', process.env);
+  const rateMaxRequests = serverLimitFromEnv('rateMaxRequests', process.env);
+  const limit = checkRateLimit(ip, Date.now(), rateWindowMs, rateMaxRequests);
   if (!limit.allowed) {
     // 429 = Too Many Requests，是「请求太频繁」的标准 HTTP 状态码。
     // 中文文案会被前端 errorText() 原样透传（服务端已翻译，前端不重复翻译）。
@@ -251,17 +250,25 @@ export async function POST(req: Request) {
   // 使用严格比较，避免任意字符串误开启研究模式
   const research = payload.mode === 'research';
 
-  // 研究模式给 55 秒，普通聊天仍保持 25 秒
-  const timeoutMs = research ? RESEARCH_TIMEOUT_MS : TIMEOUT_MS;
+  // 默认值仍是 55 秒 / 25 秒，但设置页可以改；本次请求现取现用。
+  const timeoutMs = research
+    ? limitOf(byok.limits, 'researchTimeoutMs')
+    : limitOf(byok.limits, 'chatTimeoutMs');
+  // 下面几个也会被 zod 的 inputSchema 与工具调用共用，先一次算好，保证口径一致。
+  const searchMaxResults = limitOf(byok.limits, 'searchMaxResults');
+  const fetchMaxUrls = limitOf(byok.limits, 'fetchMaxUrls');
+  const fetchContentChars = limitOf(byok.limits, 'fetchContentChars');
 
   // explainError 放在 timeoutMs 计算之后，才能显示本次真正的超时秒数
   const explainError = (error: unknown) => explain(error, timedOut, timeoutMs);
   // 本次请求的工具预算。研究模式要查证更多要点，所以放宽一些。
-  const toolCallBudget = research ? RESEARCH_TOOL_CALL_BUDGET : TOOL_CALL_BUDGET;
+  const toolCallBudget = research
+    ? limitOf(byok.limits, 'researchToolCallBudget')
+    : limitOf(byok.limits, 'chatToolCallBudget');
   // 本次请求允许模型走几步。原来这个三元式直接写在下面的 stopWhen 里，
   // 现在提成变量：证据账本要记「真正生效的值」，必须与 stopWhen 引用同一份，
   // 而不是在账本里再抄一遍字面量（抄一遍迟早会漂移到对不上）。
-  const maxSteps = research ? 8 : 5;
+  const maxSteps = research ? limitOf(byok.limits, 'researchMaxSteps') : limitOf(byok.limits, 'chatMaxSteps');
 
   /**
    * 本次请求的「累计统计」。
@@ -316,7 +323,10 @@ export async function POST(req: Request) {
   // 行为零变化；用户在设置页给这厂商单独设了上限，就用那个值。
   // 账本记的 config.contextBudget 引用的也是这个变量，所以「实际生效值」和账本永远一致。
   const contextBudget = contextBudgetFor(byok, model);
-  const context = truncate(messages, contextBudget);
+  const context = truncate(
+    messages, contextBudget,
+    limitOf(byok.limits, 'pinnedMessages'), limitOf(byok.limits, 'pinnedChars'),
+  );
   if (context.length === 0) {
     recordBlocked('没有可发送的用户消息');
     return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
@@ -375,7 +385,7 @@ export async function POST(req: Request) {
     } catch (error) {
       return { ok: false, error: explainError(error) };
     }
-  });
+  }, limitOf(byok.limits, 'fallbackTries'));
 
   if (!picked.ok) {
     // 全挂：记 error 而不是 blocked（确实尝试过创建模型对象）。
@@ -408,7 +418,7 @@ export async function POST(req: Request) {
     model: modelInstance,
     // 用户在设置页给这家设了最大输出 token 才传；没设时 outputTokensFor 返回 undefined，
     // 与「不写这一行」完全等价，老链路行为一字不差（undefined 不会变成 0 或默认值）。
-    maxOutputTokens: outputTokensFor(byok, model),
+    maxOutputTokens: outputTokensFor(byok, model) ?? (limitOf(byok.limits, 'chatOutputTokens') || undefined),
     // 系统指令按顺序拼三段，用 filter(Boolean) 丢掉空段再 join：
     //   ① 角色预设（一定有） ② 研究模式指令（仅 research） ③ 知识库资料（仅命中时）
     // 写成数组拼接而不是嵌套三元，以后再加第四段不用重写整行。
@@ -434,7 +444,8 @@ export async function POST(req: Request) {
         // inputSchema：模型调用工具时必须提供 query，maxResults 可选
         inputSchema: z.object({
           query: z.string().describe('要搜索的关键词，尽量简短、具体'),
-          maxResults: z.number().min(1).max(10).optional().describe('需要几条结果，默认 5 条'),
+          maxResults: z.number().min(1).max(searchMaxResults).optional()
+            .describe(`需要几条结果，默认 5 条，最多 ${searchMaxResults} 条`),
         }),
 
         // execute：模型决定调用后，真正执行的函数
@@ -454,7 +465,12 @@ export async function POST(req: Request) {
           try {
             // 第三个参数是 BYOK 的 Tavily key（可能为空串，工具内部会回退环境变量）。
             // 只在调用时传，不写进 stats / 账本 / 日志。
-            const results = await webSearch(query, maxResults, tavilyKey);
+            const results = await webSearch(
+              query, maxResults, tavilyKey,
+              limitOf(byok.limits, 'searchTimeoutMs'),
+              limitOf(byok.limits, 'searchContentChars'),
+              searchMaxResults,
+            );
             // 搜索摘要也会进模型上下文，把它累计进去，前端才能展示成本来源
             stats.fetchedChars += results.reduce((sum, item) => sum + item.content.length, 0);
             return results;
@@ -472,14 +488,14 @@ export async function POST(req: Request) {
       webFetch: tool({
         // 这个描述必须强调「按段读取」：模型不能假设一次会拿到完整长文。
         description:
-          '读取一个或多个网页的正文。每次对每个网页最多返回 6000 字符，并附带 totalChars、truncated 和 nextStart。先传 start=0；若 truncated=true，用返回的 nextStart 继续读取下一段。适合确认搜索摘要细节、阅读官方长文档或引用原文。不要抓取用户没要求访问的私人网址。',
+          `读取一个或多个网页的正文。每次对每个网页最多返回 ${fetchContentChars} 字符，并附带 totalChars、truncated 和 nextStart。先传 start=0；若 truncated=true，用返回的 nextStart 继续读取下一段。适合确认搜索摘要细节、阅读官方长文档或引用原文。不要抓取用户没要求访问的私人网址。`,
 
         inputSchema: z.object({
           urls: z
             .array(z.string())
             .min(1)
-            .max(5)
-            .describe('要读取的网页地址，最多 5 个，优先选择官方或高可信来源'),
+            .max(fetchMaxUrls)
+            .describe(`要读取的网页地址，最多 ${fetchMaxUrls} 个，优先选择官方或高可信来源`),
           start: z
             .number()
             .int()
@@ -499,7 +515,12 @@ export async function POST(req: Request) {
 
           try {
             // 和 webSearch 用同一把 BYOK key；缓存命中时工具内部不会再请求 Tavily。
-            const pages = await webFetch(urls, start, tavilyKey);
+            const pages = await webFetch(
+              urls, start, tavilyKey,
+              limitOf(byok.limits, 'fetchTimeoutMs'),
+              fetchContentChars,
+              fetchMaxUrls,
+            );
             // 每段最多 6000 字符，多次续读会累加；这里是成本的主要来源
             stats.fetchedChars += pages.reduce((sum, page) => sum + page.content.length, 0);
             return pages;

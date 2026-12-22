@@ -47,7 +47,11 @@ function limitedString(value: unknown, limit: number): string | null {
  * 并把其中过长的字符串字段截断。JSON.parse 出来的都是纯数据，没有函数，
  * 浅拷贝就够安全，也能保住圆桌的 data-roundtable、工具卡片等片段。
  */
-function cleanPart(raw: unknown): Record<string, unknown> | null {
+function cleanPart(
+  raw: unknown,
+  textChars = MAX_IMPORT_TEXT_CHARS,
+  partsMax = MAX_IMPORT_PARTS,
+): Record<string, unknown> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const p = raw as Record<string, unknown>;
   const type = typeof p.type === 'string' ? p.type : '';
@@ -59,9 +63,9 @@ function cleanPart(raw: unknown): Record<string, unknown> | null {
 
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(p)) {
-    if (typeof value === 'string') out[key] = value.slice(0, MAX_IMPORT_TEXT_CHARS);
+    if (typeof value === 'string') out[key] = value.slice(0, textChars);
     else if (value === null || typeof value === 'number' || typeof value === 'boolean') out[key] = value;
-    else if (Array.isArray(value)) out[key] = value.slice(0, MAX_IMPORT_PARTS);
+    else if (Array.isArray(value)) out[key] = value.slice(0, partsMax);
     else if (typeof value === 'object') out[key] = value; // metadata / data 等嵌套对象原样保留
   }
   return out;
@@ -72,7 +76,20 @@ function cleanPart(raw: unknown): Record<string, unknown> | null {
  * 三件事：条数上限、id 去重（React 的 key 不能重复）、角色与 parts 白名单。
  * 缺 id 时按位置补一个稳定的 imported-N，避免渲染报错。
  */
-export function cleanMessages(raw: unknown, max = MAX_IMPORT_MESSAGES): UIMessage[] {
+/** 导入清洗的可调参数：四项都对应限制注册表里的「本机界面」项 */
+export type ImportLimits = {
+  messages?: number;
+  textChars?: number;
+  parts?: number;
+  titleChars?: number;
+};
+
+export function cleanMessages(
+  raw: unknown,
+  max = MAX_IMPORT_MESSAGES,
+  textChars = MAX_IMPORT_TEXT_CHARS,
+  partsMax = MAX_IMPORT_PARTS,
+): UIMessage[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: UIMessage[] = [];
@@ -82,8 +99,8 @@ export function cleanMessages(raw: unknown, max = MAX_IMPORT_MESSAGES): UIMessag
     const m = item as Record<string, unknown>;
     if (typeof m.role !== 'string' || !ROLES.has(m.role)) continue;
     if (!Array.isArray(m.parts)) continue;
-    const parts = m.parts.slice(0, MAX_IMPORT_PARTS)
-      .map(cleanPart)
+    const parts = m.parts.slice(0, partsMax)
+      .map(p => cleanPart(p, textChars, partsMax))
       .filter((p): p is Record<string, unknown> => p !== null);
     if (parts.length === 0) continue;
     let id = limitedString(m.id, 80) ?? '';
@@ -109,14 +126,19 @@ export function cleanMessages(raw: unknown, max = MAX_IMPORT_MESSAGES): UIMessag
  * 导入一份空文件没有任何意义，还会在侧栏凭空多一个会话。
  * 标题缺失 / 超长都有兜底，绝不把 undefined 显示到界面上。
  */
-export function parseSessionImport(text: string): SessionImport | null {
+export function parseSessionImport(text: string, lim: ImportLimits = {}): SessionImport | null {
   let raw: unknown;
   try { raw = JSON.parse(text); } catch { return null; }
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
-  const messages = cleanMessages(obj.messages);
+  const messages = cleanMessages(
+    obj.messages,
+    lim.messages ?? MAX_IMPORT_MESSAGES,
+    lim.textChars ?? MAX_IMPORT_TEXT_CHARS,
+    lim.parts ?? MAX_IMPORT_PARTS,
+  );
   if (messages.length === 0) return null;
-  const title = limitedString(obj.title, MAX_IMPORT_TITLE_CHARS)?.trim() || '导入会话';
+  const title = limitedString(obj.title, lim.titleChars ?? MAX_IMPORT_TITLE_CHARS)?.trim() || '导入会话';
   return { title, messages };
 }
 
@@ -134,7 +156,7 @@ export type SessionConfig = {
   mode: 'chat' | 'research';
   roundtableOn: boolean;
   rtModels: string[];
-  rtRounds: 1 | 2;
+  rtRounds: number;
   rtMode: 'discuss' | 'pipeline';
 };
 
@@ -152,7 +174,12 @@ const MAX_CONFIG_MODELS = 3;
  *
  * 返回 null 不算错误，只表示「这个会话没存过 / 存的配置不可用」。
  */
-export function cleanSessionConfig(raw: unknown, allowed: string[]): SessionConfig | null {
+export function cleanSessionConfig(
+  raw: unknown,
+  allowed: string[],
+  maxRounds = 2,
+  maxModels = MAX_CONFIG_MODELS,
+): SessionConfig | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const c = raw as Record<string, unknown>;
   const model = limitedString(c.model, 40);
@@ -162,11 +189,12 @@ export function cleanSessionConfig(raw: unknown, allowed: string[]): SessionConf
   if (c.mode !== 'chat' && c.mode !== 'research') return null;
   if (typeof c.roundtableOn !== 'boolean') return null;
   if (!Array.isArray(c.rtModels)) return null;
-  if (c.rtRounds !== 1 && c.rtRounds !== 2) return null;
+  if (typeof c.rtRounds !== 'number' || !Number.isInteger(c.rtRounds)
+    || c.rtRounds < 1 || c.rtRounds > maxRounds) return null;
   if (c.rtMode !== 'discuss' && c.rtMode !== 'pipeline') return null;
   const rtModels = c.rtModels
     .filter((x): x is string => typeof x === 'string' && allowed.includes(x))
-    .slice(0, MAX_CONFIG_MODELS);
+    .slice(0, maxModels);
   return {
     model,
     preset,
@@ -198,9 +226,9 @@ export const MAX_DRAFT_CHARS = 20_000;
  * 直接塞进 <input value={...}> 会让 React 报「受控组件值类型不对」。
  * 超过上限才 slice 截断，正常长度原样返回，不改动用户输入的一个字。
  */
-export function cleanDraft(raw: unknown): string {
+export function cleanDraft(raw: unknown, max = MAX_DRAFT_CHARS): string {
   if (typeof raw !== 'string') return '';
-  return raw.slice(0, MAX_DRAFT_CHARS);
+  return raw.slice(0, max);
 }
 
 // ── 长对话的锚点目录 ───────────────────────────────────────
@@ -237,10 +265,14 @@ export const anchorDomId = (index: number) => `stardust-anchor-${index}`;
  * 泛型 <M> 是为了能直接接 ChatUIMessage（带自定义 metadata 的 UIMessage），
  * 调用方不用做类型断言；函数本身完全不读 metadata。
  */
-export function buildAnchors<M>(messages: readonly UIMessage<M>[]): Anchor[] {
+export function buildAnchors<M>(
+  messages: readonly UIMessage<M>[],
+  max = MAX_ANCHORS,
+  labelChars = ANCHOR_LABEL_CHARS,
+): Anchor[] {
   const out: Anchor[] = [];
   let round = 0;
-  for (let i = 0; i < messages.length && out.length < MAX_ANCHORS; i++) {
+  for (let i = 0; i < messages.length && out.length < max; i++) {
     const m = messages[i];
     if (m.role !== 'user') continue;
     round++;
@@ -250,7 +282,7 @@ export function buildAnchors<M>(messages: readonly UIMessage<M>[]): Anchor[] {
       .replace(/\s+/g, ' ')
       .trim();
     const label = text
-      ? text.slice(0, ANCHOR_LABEL_CHARS) + (text.length > ANCHOR_LABEL_CHARS ? '…' : '')
+      ? text.slice(0, labelChars) + (text.length > labelChars ? '…' : '')
       : `第 ${round} 轮`;
     out.push({ id: anchorDomId(i), label, round });
   }
@@ -374,7 +406,7 @@ function numOrMinus(value: unknown): number {
  * 事件要直接进 React 渲染，字段类型不对就会白屏或显示 NaN。
  * 只保留白名单字段、丢掉坏条目、按时间升序排好、截最近 MAX_EVENTS 条。
  */
-export function cleanTimeline(raw: unknown): TimelineEvent[] {
+export function cleanTimeline(raw: unknown, max = MAX_EVENTS): TimelineEvent[] {
   if (!Array.isArray(raw)) return [];
   const out: TimelineEvent[] = [];
   for (const item of raw) {
@@ -396,7 +428,7 @@ export function cleanTimeline(raw: unknown): TimelineEvent[] {
     });
   }
   out.sort((a, b) => a.at - b.at);
-  return out.slice(-MAX_EVENTS);
+  return out.slice(-max);
 }
 
 /**
@@ -404,8 +436,8 @@ export function cleanTimeline(raw: unknown): TimelineEvent[] {
  * slice(-N) 取末尾 N 项：事件本来就按时间追加，等价于「丢最旧的」。
  * 返回新数组而不是改原数组，配合 setEvents(prev => ...) 的函数式更新。
  */
-export function appendEvent(list: TimelineEvent[], event: TimelineEvent): TimelineEvent[] {
-  return [...list, event].slice(-MAX_EVENTS);
+export function appendEvent(list: TimelineEvent[], event: TimelineEvent, max = MAX_EVENTS): TimelineEvent[] {
+  return [...list, event].slice(-max);
 }
 
 /** 把 -1 显示成破折号，其余原样转成字符串 */

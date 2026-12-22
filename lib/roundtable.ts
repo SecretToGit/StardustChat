@@ -121,10 +121,17 @@ export const MAX_PROMPT_CHARS = 8000;
  * 本函数不自己去读环境变量，保持纯逻辑、可单测。
  * 返回带 ok 的联合类型：调用方必须先判 ok 才能拿到 config，
  * 比「出错就抛异常」更不容易漏掉错误分支。
+ *
+ * 【参数 maxModels / maxRounds（设置页可调）】
+ * 默认仍是上面两个常量，所以老调用、老测试行为一字不差。
+ * /api/roundtable 会从 lib/limits.ts 的注册表取用户设的值传进来；
+ * 本文件刻意不 import 那个模块，保持零依赖、能被 node:test 直接跑。
  */
 export function parseRoundtable(
   body: Record<string, unknown>,
   usable: { id: string; label: string }[],
+  maxModels = MAX_MODELS,
+  maxRounds = MAX_ROUNDS,
 ): { ok: true; config: RoundtableConfig } | { ok: false; error: string } {
   const raw = body.models;
 
@@ -139,8 +146,8 @@ export function parseRoundtable(
   if (models.length < MIN_MODELS) {
     return { ok: false, error: `圆桌讨论至少需要 ${MIN_MODELS} 个模型。` };
   }
-  if (models.length > MAX_MODELS) {
-    return { ok: false, error: `圆桌讨论最多支持 ${MAX_MODELS} 个模型。` };
+  if (models.length > maxModels) {
+    return { ok: false, error: `圆桌讨论最多支持 ${maxModels} 个模型。` };
   }
 
   // 白名单：只有 usable 里出现的代号才放行。
@@ -154,8 +161,8 @@ export function parseRoundtable(
   // 一律拒绝，否则 null 会悄悄变成 1 轮，等于校验被绕过。
   // 前端没带 rounds 的旧请求仍然走默认值，不受影响。
   const rounds = body.rounds === undefined ? 1 : body.rounds;
-  if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 1 || rounds > MAX_ROUNDS) {
-    return { ok: false, error: `讨论轮数必须是 1 到 ${MAX_ROUNDS} 之间的整数。` };
+  if (typeof rounds !== 'number' || !Number.isInteger(rounds) || rounds < 1 || rounds > maxRounds) {
+    return { ok: false, error: `讨论轮数必须是 1 到 ${maxRounds} 之间的整数。` };
   }
 
   // preset 不在这里做白名单：lib/presets.ts 的 instructionsOf 已有兜底，
@@ -262,12 +269,22 @@ export function planPipelineTurns(config: RoundtableConfig, labels: Map<string, 
  * 第 1 轮的 prior 是空数组，拼出来就只有问题本身。
  *
  * 【两道截断】
- * 单条发言截到 TURN_TEXT_LIMIT，整段再截到 MAX_PROMPT_CHARS。
+ * 单条发言截到 turnChars，整段再截到 promptChars。
  * 3 家 × 2 轮时上下文会滚雪球，不截断会让后面几家的输入 token 暴涨。
  * 只取 status === 'done' 的发言：失败或还没说完的不该被当成可信依据。
+ *
+ * 【三个可选参数（设置页可调）】
+ * questionChars / turnChars / promptChars 默认等于本文件顶部三个常量，
+ * 由 /api/roundtable 从限制注册表取用户设的值传入；老调用零改动。
  */
-export function buildPrompt(question: string, prior: RoundtableTurn[]): string {
-  const q = question.trim().slice(0, MAX_QUESTION_CHARS);
+export function buildPrompt(
+  question: string,
+  prior: RoundtableTurn[],
+  questionChars = MAX_QUESTION_CHARS,
+  turnChars = TURN_TEXT_LIMIT,
+  promptChars = MAX_PROMPT_CHARS,
+): string {
+  const q = question.trim().slice(0, questionChars);
   const parts: string[] = [`【本轮问题】\n${q}`];
 
   const finished = prior.filter(t => t.status === 'done' && t.text.trim());
@@ -276,12 +293,12 @@ export function buildPrompt(question: string, prior: RoundtableTurn[]): string {
     for (const t of finished) {
       // 带上「谁、第几轮、是不是汇总」，模型才知道该回应谁的观点
       const tag = `[${t.modelLabel} · 第 ${t.round} 轮${t.stage === 'summary' ? ' · 汇总' : ''}]`;
-      parts.push('', `${tag}\n${t.text.trim().slice(0, TURN_TEXT_LIMIT)}`);
-      if (parts.join('\n').length >= MAX_PROMPT_CHARS) break;
+      parts.push('', `${tag}\n${t.text.trim().slice(0, turnChars)}`);
+      if (parts.join('\n').length >= promptChars) break;
     }
   }
 
-  return parts.join('\n').slice(0, MAX_PROMPT_CHARS);
+  return parts.join('\n').slice(0, promptChars);
 }
 
 /**
