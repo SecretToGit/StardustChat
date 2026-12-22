@@ -91,13 +91,11 @@ import { ContextPreview } from '@/components/context-preview';
 // 预设角色清单：PRESETS 是下拉框的选项，DEFAULT_PRESET_ID 是初始值。
 // route.ts 用的是同一份文件，保证前后端认的是同一批 id，不会写岔。
 import { PRESETS, DEFAULT_PRESET_ID } from '@/lib/presets';
-// L4 圆桌的「数量上限」常量。为什么客户端能 import 服务端也在用的文件：
+// L4 圆桌的「至少 2 家」下限。为什么客户端能 import 服务端也在用的文件：
 // lib/roundtable.ts 是纯逻辑，不读环境变量、不碰 API key，
-// 前后端共用同一份上限，界面提示才不会和后端的校验对不上。
-import { MAX_MODELS, MIN_MODELS } from '@/lib/roundtable';
-// 钉住历史的两道上限，和服务端裁剪用的是同一份常量：
-// 界面据此禁用「钉住」按钮并写进预演说明，不会出现「界面让钉、后端不认」。
-import { MAX_PINNED_MESSAGES, PINNED_CHAR_LIMIT } from '@/lib/context';
+// 前后端共用同一份下限，界面提示才不会和后端的校验对不上。
+// 家数「上限」如今由设置页决定，在 Home() 里用 limitOf 取，不再是写死的常量。
+import { MIN_MODELS } from '@/lib/roundtable';
 // ③ 证据账本的纯函数：界面负责「清洗校验 / 导出成文 / 复现配置」，
 // 服务端负责「生成」，两边 import 同一份 lib/ledger.ts，口径永远一致。
 // 它不读环境变量、不碰 key、不发请求，浏览器打包进来是安全的。
@@ -119,7 +117,7 @@ import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from
 import {
   parseSessionImport, cleanSessionConfig, cleanDraft, buildAnchors, anchorDomId,
   parseResponseMeta, apiPathOf, cleanTimeline, appendEvent, eventLine,
-  MAX_EVENTS, type SessionConfig, type RequestMeta, type TimelineEvent,
+  type SessionConfig, type RequestMeta, type TimelineEvent,
 } from '@/lib/session-io';
 // 「发送前一眼」：不展开的一行总览，纯展示组件，零状态、零请求。
 // 放在上下文预算明细上方：先扫一眼关键数字，想看丢弃了哪几条再点开明细。
@@ -131,6 +129,9 @@ import {
   cleanSettings, mergeProviderOptions, byokForRequest, budgetOfSettings,
   SETTINGS_KEY, type UserSettings,
 } from '@/lib/byok';
+// 限制注册表：前端那些写死的数（输入字数、草稿长度、锚点条数、圆桌家数……）
+// 统一改成 limitOf(settings.limits, '...') 现取，没改过就得到注册表里的默认值。
+import { limitOf } from '@/lib/limits';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -252,7 +253,7 @@ const ACTIVE_KEY = 'stardust-chat:active';    // 存「当前会话的 id」这�
 const msgKey = (id: string) => `stardust-chat:messages:${id}`;
 /** 每个会话「还没发出去的输入框文字」单独一个键，切会话/刷新/误关标签后能找回来 */
 const draftKey = (id: string) => `stardust-chat:draft:${id}`;
-/** 排障用的事件时间线：整个应用共用一份，只存最近 MAX_EVENTS 条统计摘要（无正文、无 key） */
+/** 排障用的事件时间线：整个应用共用一份，只存最近若干条统计摘要（上限由设置页定，无正文、无 key） */
 const EVENTS_KEY = 'stardust-chat:events';
 /** 生成一个短随机 id：Math.random 转 36 进制后取一小段，够本地使用 */
 const newId = () => Math.random().toString(36).slice(2, 10);
@@ -339,7 +340,8 @@ const STARTER_PROMPTS = [
  * 后半段凭空消失，还不知道为什么。这里改用「允许输入 + 实时显示字数 +
  * 超限时禁用发送并说明原因」，信息不丢、原因可见，体验更可控。
  *
- * 它也是一份顶层静态配置，不放进 Home()，理由和 STARTER_PROMPTS 一样。
+ * 现在它只是「没改设置时」的默认值：真正生效的值在 Home() 里用
+ * limitOf(settings.limits, 'maxInputChars') 取，登记的默认值同样是 8000。
  */
 const MAX_INPUT_CHARS = 8000;
 
@@ -380,7 +382,7 @@ const textOf = (message: ChatUIMessage) =>
  * ③ 「按此配置重放」要靠它拿到「同一问题」。为什么倒序找：
  * 一轮问答之间可能夹着工具卡片、圆桌发言块等助手消息，往回遇到的
  * 第一条 role === 'user' 才是这一轮真正的问题。
- * 找不到、或问题超过 MAX_INPUT_CHARS（发不出去）就返回空串，
+ * 找不到、或问题超过本次生效的单条字数上限（发不出去）就返回空串，
  * 界面据此禁用重放按钮，不给出点了没反应的死按钮。
  */
 /**
@@ -394,11 +396,11 @@ function markRequestStart(ref: { current: number | null }) {
   ref.current = performance.now();
 }
 
-function questionBefore(messages: ChatUIMessage[], index: number): string {
+function questionBefore(messages: ChatUIMessage[], index: number, maxChars = MAX_INPUT_CHARS): string {
   for (let k = index - 1; k >= 0; k--) {
     if (messages[k].role === 'user') {
       const text = textOf(messages[k]).trim();
-      return text.length > MAX_INPUT_CHARS ? '' : text;
+      return text.length > maxChars ? '' : text;
     }
   }
   return '';
@@ -522,7 +524,11 @@ function roundtableMarkdown(message: ChatUIMessage): string {
  * 刻意不改动正文 —— 导出的是原始 Markdown 源码，不是渲染后的样子；
  * 给机器读的协议原文会先剥掉、再由纯函数排版成人能读的段落。
  */
-function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
+function buildMarkdown(
+  title: string,
+  messages: ChatUIMessage[],
+  conv: { maxItems?: number; claimChars?: number } = {},
+): string {
   const usage = sessionUsage(messages);
   const lines: string[] = [
     `# ${title}`,
@@ -556,7 +562,7 @@ function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
       // 待确认 / 收敛轨迹，追加到这条消息末尾，导出文件才不会丢掉这部分信息。
       // convergenceFromTurns 对普通聊天、分工指派、老消息、汇总失败都返回 null，
       // 所以只有真的解析出清单的消息才会多这一段，绝不拼一份假矩阵。
-      const report = convergenceFromTurns(extractTurns(m.parts));
+      const report = convergenceFromTurns(extractTurns(m.parts), undefined, conv.maxItems, conv.claimChars);
       if (report) lines.push(convergenceMarkdown(report), '');
     }
   }
@@ -631,6 +637,30 @@ export default function Home() {
   // BYOK：设置页存在本机的厂商 / Tavily 配置。初始值给一份干净的空设置，
   // 真正读 localStorage 放在下面的 useEffect 里（浏览器 API 不能出现在渲染期）。
   const [settings, setSettings] = useState<UserSettings>(() => cleanSettings(null));
+  /**
+   * 本次界面真正生效的一组「限制值」。
+   * settings.limits 里只存和默认值不同的项，limitOf 负责补默认值 + 再夹一次范围，
+   * 所以下面每一个都是可直接用的数字，且和设置页、服务端看到的是同一套规则。
+   * 全部是从 state 算出来的派生值，不新增 useState。
+   */
+  const lim = settings.limits;
+  const maxInputChars = limitOf(lim, 'maxInputChars');
+  const maxDraftChars = limitOf(lim, 'maxDraftChars');
+  const maxAnchors = limitOf(lim, 'maxAnchors');
+  const anchorLabelChars = limitOf(lim, 'anchorLabelChars');
+  const maxEvents = limitOf(lim, 'maxEvents');
+  const maxPinned = limitOf(lim, 'pinnedMessages');
+  const pinnedChars = limitOf(lim, 'pinnedChars');
+  const maxModels = limitOf(lim, 'roundtableMaxModels');
+  const maxRounds = limitOf(lim, 'roundtableMaxRounds');
+  const convergenceItems = limitOf(lim, 'convergenceItems');
+  const convergenceClaimChars = limitOf(lim, 'convergenceClaimChars');
+  const importLimits = {
+    messages: limitOf(lim, 'maxImportMessages'),
+    textChars: limitOf(lim, 'maxImportTextChars'),
+    parts: limitOf(lim, 'maxImportParts'),
+    titleChars: limitOf(lim, 'maxImportTitleChars'),
+  };
   const [selected, setSelected] = useState('deepseek');       // 下拉框当前选中的厂商
   const [preset, setPreset] = useState(DEFAULT_PRESET_ID);     // 选中的角色（只影响之后新发的消息）
   // 运行模式：'chat' = 普通聊天，'research' = 深度研究（后端会先查证再回答）。
@@ -642,8 +672,8 @@ export default function Home() {
   // 所以不算往 Home() 里堆与单个 useChat 耦合的状态（当初为 L4 定的纪律③）。
   const [roundtableOn, setRoundtableOn] = useState(false);   // 是否开启多模型模式
   const [rtModels, setRtModels] = useState<string[]>([]);      // 勾选参与的模型代号
-  // 讨论轮数只有 1 或 2（对应 lib/roundtable.ts 的 MAX_ROUNDS）。
-  // 写成字面量联合而不是 number，才能直接放进 SessionConfig 存进会话配置里。
+  // 讨论轮数上限由设置页定（默认 2，和 lib/roundtable.ts 的 MAX_ROUNDS 一致）。
+  // 用 number 而不是 1|2 字面量联合，才能把设置页调大的值存进 SessionConfig。
   const [rtRounds, setRtRounds] = useState<number>(1);          // 仅 discuss 用；上限由设置页决定
   // L4-B：编排模式。discuss=圆桌讨论，pipeline=起草/审校/定稿分工指派。
   // 用字面量联合类型，写错模式名编辑器会直接标红。
@@ -673,6 +703,12 @@ export default function Home() {
   const startedAtRef = useRef<number | null>(null); // 记下这一轮点「发送」的时刻，用来算首字延迟
   const listRef = useRef<HTMLDivElement>(null);    // 消息滚动容器，自动滚到底部要用它
   const stickRef = useRef(true);                   // 用户是否「贴着底部」看（往上翻历史时不要强行拉回去）
+  // transport 由 useMemo([]) 只创建一次，闭包里拿不到后来变化的 maxEvents。
+  // 用一个 ref 把「当前生效的事件上限」递进去，改设置后下一次响应就按新值截断。
+  const eventMaxRef = useRef(20);
+
+  // 设置页保存后（或本页读到设置后）把新上限同步给 ref；只写 ref、不 setState。
+  useEffect(() => { eventMaxRef.current = maxEvents; }, [maxEvents]);
 
   /**
    * 副作用 ①：页面一打开，读本机设置 + 去 /api/models 问「哪些厂商能用」，再合并成一份清单。
@@ -757,7 +793,7 @@ export default function Home() {
       // 不会因为依赖变化重建 transport、打断正在进行的流式输出。
       fetch: makeMetaFetch(meta => {
         setLastMeta(meta);
-        setEvents(prev => appendEvent(prev, meta));
+        setEvents(prev => appendEvent(prev, meta, eventMaxRef.current));
       }),
       prepareSendMessagesRequest: ({ body, messages, id, trigger, messageId }) => {
         const b = (body ?? {}) as Record<string, unknown>;
@@ -793,13 +829,13 @@ export default function Home() {
    * 直接由 input 算出来，不需要 useState —— 派生值永远和输入框一致，
    * 不会出现「状态忘了同步」的 bug。它同时控制字数提示和发送按钮。
    */
-  const tooLong = input.length > MAX_INPUT_CHARS;
+  const tooLong = input.length > maxInputChars;
 
   /**
    * pinCount：当前会话里被标记「钉住」的消息条数。
    * 和 tooLong 一样是由已有状态算出来的派生值，不需要 useState，
    * 所以绝不会出现「标记改了、计数没同步」的 bug。
-   * 用途：达到 MAX_PINNED_MESSAGES 时禁用新增钉住（取消永远可用）。
+   * 用途：达到「设置页定的钉住条数」时禁用新增钉住（取消永远可用）。
    */
   const pinCount = messages.filter(m => m.metadata?.pinned).length;
 
@@ -809,7 +845,7 @@ export default function Home() {
    * 切会话 / 导入 / 删除后也不会残留上一个会话的目录。
    * 生成规则全部在 lib/session-io.ts 的 buildAnchors 里（纯函数、有单测）。
    */
-  const anchors = buildAnchors(messages);
+  const anchors = buildAnchors(messages, maxAnchors, anchorLabelChars);
 
   /**
    * sessionTotal（v3 ④）：整个会话的累计用量。
@@ -871,9 +907,17 @@ export default function Home() {
     if (restoredRef.current) return;
     restoredRef.current = true;
     queueMicrotask(() => {
+      // 恢复阶段发生在 effect 里（依赖数组为空），拿不到组件里那组派生值，
+      // 所以就地再读一次本机设置，用同一份 limitOf 取上限，口径与界面一致。
+      const savedLimits = readSettings().limits;
       // 事件时间线单独 try：它只是排障记录，坏数据绝不能拖垮会话/消息的恢复。
-      // cleanTimeline 会白名单清洗、按时间排序、截最近 MAX_EVENTS 条。
-      try { setEvents(cleanTimeline(JSON.parse(localStorage.getItem(EVENTS_KEY) ?? '[]'))); }
+      // cleanTimeline 会白名单清洗、按时间排序、截最近「设置页定的」条数。
+      try {
+        setEvents(cleanTimeline(
+          JSON.parse(localStorage.getItem(EVENTS_KEY) ?? '[]'),
+          limitOf(savedLimits, 'maxEvents'),
+        ));
+      }
       catch { /* 事件记录坏了就当没有 */ }
       try {
         const list = JSON.parse(localStorage.getItem(INDEX_KEY) ?? '[]') as ChatSession[];
@@ -884,7 +928,7 @@ export default function Home() {
           setActiveId(valid);
           const raw = localStorage.getItem(msgKey(valid));
           if (raw) setMessages(JSON.parse(raw) as ChatUIMessage[]);
-          setInput(cleanDraft(localStorage.getItem(draftKey(valid))));
+          setInput(cleanDraft(localStorage.getItem(draftKey(valid)), limitOf(savedLimits, 'maxDraftChars')));
           return;
         }
         const legacy = localStorage.getItem('stardust-chat:messages');
@@ -1063,7 +1107,7 @@ export default function Home() {
   /**
    * submit(e)：点「发送」或按回车时触发。
    * e.preventDefault() 阻止表单默认的整页刷新（否则单页应用会重载）。
-   * 守卫：空内容、超过 MAX_INPUT_CHARS、正在生成、还没选中会话，都直接返回。
+   * 守卫：空内容、超过本次生效的单条字数上限、正在生成、还没选中会话，都直接返回。
    *      超长这条是 v3 ③ 加的第二道防线：界面上按钮已禁用，但用户仍可能
    *      按回车提交表单，所以函数里必须再挡一次，且不清空输入（留着让用户删减）。
    * 然后记开始时间、重置上一轮的首字延迟、把消息交给 useChat，清空输入框。
@@ -1116,7 +1160,7 @@ export default function Home() {
   function byokIds(): string[] {
     const ids = roundtableOn && rtModels.length >= MIN_MODELS
       ? [selected, ...rtModels]
-      : [selected, ...options.slice(0, 3).map(o => o.id)];
+      : [selected, ...options.slice(0, limitOf(lim, 'fallbackTries')).map(o => o.id)];
     return [...new Set(ids)];
   }
 
@@ -1220,7 +1264,7 @@ export default function Home() {
     // 先清洗：坏数据 / 老消息直接不动作，和界面显示用的是同一个解析器
     const entry = parseLedgerEvidence(raw);
     if (!entry) return;
-    const question = questionBefore(messages, index);
+    const question = questionBefore(messages, index, maxInputChars);
     if (!question) return;
     const cfg = replayConfigOf(entry);
     const nextMode = cfg.mode === 'research' ? 'research' : 'chat';
@@ -1253,7 +1297,9 @@ export default function Home() {
     const day = new Date().toISOString().slice(0, 10);   // 取 YYYY-MM-DD，运行时生成
     const base = `stardust-${safeFileName(title)}-${day}`;
     if (format === 'md') {
-      downloadText(`${base}.md`, buildMarkdown(title, messages), 'text/markdown;charset=utf-8');
+      downloadText(`${base}.md`, buildMarkdown(title, messages, {
+        maxItems: convergenceItems, claimChars: convergenceClaimChars,
+      }), 'text/markdown;charset=utf-8');
     } else {
       downloadText(`${base}.json`, buildJson(title, messages), 'application/json;charset=utf-8');
     }
@@ -1280,7 +1326,7 @@ export default function Home() {
   async function importSession(file: File) {
     if (busy) return;
     try {
-      const parsed = parseSessionImport(await file.text());
+      const parsed = parseSessionImport(await file.text(), importLimits);
       if (!parsed) {
         setImportHint('导入失败：不是有效的 StardustChat 会话 .json');
         return;
@@ -1327,7 +1373,7 @@ export default function Home() {
     // 界面保持当前配置（老会话 / 导入会话没有 config 时正是这个分支）。
     // 同时把签名同步成回填后的值，避免上面的 ③-b 把它误判成「用户改了配置」。
     const target = sessions.find(s => s.id === id);
-    const cfg = cleanSessionConfig(target?.config, options.map(o => o.id));
+    const cfg = cleanSessionConfig(target?.config, options.map(o => o.id), maxRounds, maxModels);
     if (cfg) {
       setSelected(cfg.model);
       setPreset(cfg.preset);
@@ -1341,7 +1387,7 @@ export default function Home() {
     try {
       const raw = localStorage.getItem(msgKey(id));
       setMessages(raw ? (JSON.parse(raw) as ChatUIMessage[]) : []);
-      setInput(cleanDraft(localStorage.getItem(draftKey(id))));
+      setInput(cleanDraft(localStorage.getItem(draftKey(id)), maxDraftChars));
       localStorage.setItem(ACTIVE_KEY, id);
     } catch { setMessages([]); setInput(''); }
   }
@@ -1510,7 +1556,7 @@ export default function Home() {
               </div>
 
               <div className="text-zinc-500">
-                参与模型（至少 {MIN_MODELS} 家，最多 {MAX_MODELS} 家）
+                参与模型（至少 {MIN_MODELS} 家，最多 {maxModels} 家）
               </div>
               {/* 选项直接来自 /api/models 返回的 options：只有配好 key 的才出现，
                   和后端 parseRoundtable 的白名单用的是同一批数据。 */}
@@ -1525,7 +1571,7 @@ export default function Home() {
                         if (e.target.checked) {
                           // 到上限就不再加：界面上未勾选的自然保持灰着，
                           // 后端 parseRoundtable 也有同样的数量校验，两道防线。
-                          if (prev.length >= MAX_MODELS) return prev;
+                          if (prev.length >= maxModels) return prev;
                           return [...prev, m.id];
                         }
                         return prev.filter(id => id !== m.id);
@@ -1541,11 +1587,14 @@ export default function Home() {
                 <div className="mt-1 flex items-center gap-2">
                   <span className="text-zinc-500">轮数</span>
                   <select value={rtRounds} disabled={busy}
-                    onChange={e => setRtRounds(Number(e.target.value) === 2 ? 2 : 1)}
+                    onChange={e => setRtRounds(
+                      Math.min(maxRounds, Math.max(1, Number(e.target.value) || 1)),
+                    )}
                     className="rounded border px-2 py-1 text-xs">
-                    {/* 1 / 2 对应 lib/roundtable.ts 的 MAX_ROUNDS=2，改上限时这里要同步 */}
-                    <option value={1}>1 轮</option>
-                    <option value={2}>2 轮（交叉回应）</option>
+                    {/* 选项按设置页定的上限生成，后端 parseRoundtable 用同一份上限校验 */}
+                    {Array.from({ length: maxRounds }, (_, i) => i + 1).map(n => (
+                      <option key={n} value={n}>{n} 轮{n === 1 ? '' : '（交叉回应）'}</option>
+                    ))}
                   </select>
                 </div>
               )}
@@ -1650,7 +1699,7 @@ export default function Home() {
             </button>
           )}
           <p className="mt-2 leading-relaxed text-zinc-400 opacity-80">
-            只记响应头里的统计，最多 {MAX_EVENTS} 条，刷新后仍在；不含对话正文与 API key。
+            只记响应头里的统计，最多 {maxEvents} 条，刷新后仍在；不含对话正文与 API key。
             圆桌接口不写裁剪头，那几项显示破折号属正常改道，不是出错。
           </p>
         </details>
@@ -1745,9 +1794,9 @@ export default function Home() {
                   <span className="text-amber-600 dark:text-amber-400">已钉住</span>
                 )}
                 <button type="button" onClick={() => togglePin(message)}
-                  disabled={busy || (pinCount >= MAX_PINNED_MESSAGES && !message.metadata?.pinned)}
-                  title={pinCount >= MAX_PINNED_MESSAGES && !message.metadata?.pinned
-                    ? `最多钉住 ${MAX_PINNED_MESSAGES} 条，合计 ${PINNED_CHAR_LIMIT} 字符`
+                  disabled={busy || (pinCount >= maxPinned && !message.metadata?.pinned)}
+                  title={pinCount >= maxPinned && !message.metadata?.pinned
+                    ? `最多钉住 ${maxPinned} 条，合计 ${pinnedChars} 字符`
                     : '钉住后，这条消息在上下文裁剪时会被优先保留'}
                   className="hover:text-zinc-700 disabled:opacity-40 dark:hover:text-zinc-200">
                   {message.metadata?.pinned ? '取消钉住' : '钉住'}
@@ -1768,7 +1817,8 @@ export default function Home() {
                       <RoundtableView parts={message.parts} />
                       {/* ② 分歧矩阵：紧跟在圆桌视图下方。组件自己判断有没有
                           结构化清单，老消息 / 分工指派会明确标「不适用」。 */}
-                      <ConvergenceView parts={message.parts} />
+                      <ConvergenceView parts={message.parts}
+                        maxItems={convergenceItems} claimChars={convergenceClaimChars} />
                     </>
                   ) : (
                     /* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */
@@ -1803,7 +1853,7 @@ export default function Home() {
                       canReplay 用同一个 questionBefore() 判断前面有没有可重放的问题。 */}
                   <EvidenceView
                     raw={message.metadata?.evidence}
-                    canReplay={questionBefore(messages, i).length > 0}
+                    canReplay={questionBefore(messages, i, maxInputChars).length > 0}
                     disabled={busy}
                     onReplay={() => replayEvidence(message.metadata?.evidence, i)}
                   />
@@ -1929,6 +1979,7 @@ export default function Home() {
               不会出现「界面说保留 3 条、服务端却裁成 2 条」的假信息。 */}
           <ContextPreview messages={messages} draft={input}
             budget={budgetOfSettings(settings, selected)}
+            maxPinned={maxPinned} pinnedChars={pinnedChars}
             disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
           <div className="flex gap-2">
             {/* aria-label 给读屏软件一个控件名：placeholder 在部分读屏里不会被当成名字。
@@ -1951,7 +2002,7 @@ export default function Home() {
           {/* 字数提示：平时只显示「已输入 / 上限」，数字变化太频繁，
               所以整行不加 aria-live，否则读屏会随每次敲键逐字播报。 */}
           <div className="flex items-center justify-between px-1 text-xs text-zinc-400">
-            <span>{input.length} / {MAX_INPUT_CHARS}</span>
+            <span>{input.length} / {maxInputChars}</span>
             {/* 只在超限时出现的说明，文字固定；role="status" 让读屏平静地播报一次 */}
             {tooLong && (
               <span role="status" className="text-red-600 dark:text-red-400">

@@ -11,6 +11,9 @@
  *   ① 联网搜索 / 网页抓取用的 Tavily key
  *   ② 内置 6 家厂商的覆盖配置（换 key、换接口地址、换模型名、调上下文上限）
  *   ③ 自己新增厂商（名称 + 接口地址 + 模型名 + key + 参数）
+ *   ④ 「限制与预算」：项目里所有写死的数值上限（圆桌单次发言输出、上下文预算、
+ *      超时、限流、草稿字数……）都登记在 lib/limits.ts，这里按分组自动生成表单，
+ *      默认值一字不改，用户想调哪一项就调哪一项。
  *
  * 【密钥存哪、会不会泄露】
  * 全部只存**当前浏览器**的 localStorage（键名 SETTINGS_KEY），不上传、不写服务端文件。
@@ -56,6 +59,9 @@ import {
   type UserSettings,
   type ProviderSetting,
 } from '@/lib/byok';
+// 限制注册表：表单的定义、默认值、允许范围、分组、环境变量文本全从这里来。
+// 设置页不自己抄一份数字，避免「界面显示的范围」和「服务端真正夹的范围」对不上。
+import { limitOf, limitGroups, envLines, type LimitOverrides, type LimitKey, type LimitDef } from '@/lib/limits';
 
 /** 内置 6 家在界面上的中文名，和 lib/models.ts 的 MODELS 表一致 */
 const BUILTIN_LABELS: Record<string, string> = {
@@ -182,6 +188,133 @@ function ProviderCard({
         </p>
       </div>
     </details>
+  );
+}
+
+/**
+ * LimitRow：一条限制的数字输入框（纯展示，自己不存状态）。
+ *
+ * 【为什么输入框的值用 limitOf() 算】
+ * limits 里只存「和默认值不同」的项。界面要显示的是「这次真正生效的数」，
+ * 没改过就显示默认值，所以统一走 limitOf(limits, key)，不直接读 limits[key]。
+ *
+ * 【为什么不在这里夹范围】
+ * 用户可能正在把 1000 改成 20000，中间会经过 1、2、20 这些瞬间的值；
+ * 每敲一个字就夹一次会让输入框很难用。范围统一在保存时的 cleanLimits()
+ * 和服务端的 limitOf() 两处再夹，界面这里只负责「先把字收下」。
+ */
+function LimitRow({ def, limits, onSet, onReset }: {
+  def: LimitDef;
+  limits: LimitOverrides;
+  onSet: (key: LimitKey, raw: string) => void;
+  onReset: (key: LimitKey) => void;
+}) {
+  const value = limitOf(limits, def.key);
+  const changed = value !== def.fallback;
+  return (
+    <div className="flex flex-wrap items-start gap-x-3 gap-y-1 border-b py-2 last:border-b-0">
+      <label className="flex w-64 flex-col gap-1 text-xs text-zinc-500">
+        {def.label}（{def.unit}）
+        <input type="number" value={value} min={def.min} max={def.max}
+          onChange={e => onSet(def.key, e.target.value)}
+          className="w-40 rounded border px-2 py-1 text-sm" />
+      </label>
+      <div className="mt-4 flex-1 text-xs leading-relaxed text-zinc-400">
+        <div>默认 {def.fallback} · 可调 {def.min} ~ {def.max} · {def.scope === 'server' ? '服务端环境变量' : def.scope === 'client' ? '仅本机' : '随请求生效'}</div>
+        <div>{def.note}</div>
+        {def.envName && <div className="mt-1 font-mono text-zinc-500">{def.envName}</div>}
+      </div>
+      {changed && (
+        <button type="button" onClick={() => onReset(def.key)}
+          className="mt-4 rounded border px-2 py-1 text-xs text-zinc-500">恢复默认</button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * LimitsPanel：整个「限制与预算」区，按 limitGroups() 自动生成。
+ *
+ * 【为什么数据驱动而不是手写几十个 input】
+ * 注册表里现在有 40 多项，以后还会加。表单从同一份定义生成，
+ * 新增一项只需在 lib/limits.ts 加一条，界面自动出现，不会漏也不会两边对不上。
+ *
+ * 【server 级项怎么调】
+ * 它们不能随请求体走（否则任何人都能把自己的限流放大），所以这一组额外给一段
+ * 可复制的环境变量文本：填到 .env.local 或托管平台的面板里，重启后生效。
+ * 这仍然算「在设置里调」，同时没有给访客留绕过成本防线的口子。
+ */
+function LimitsPanel({ limits, onChange }: {
+  limits: LimitOverrides;
+  onChange: (next: LimitOverrides) => void;
+}) {
+  const groups = limitGroups();
+  const changedCount = Object.keys(limits).length;
+  const envText = envLines(limits).join('\n');
+
+  function onSet(key: LimitKey, raw: string) {
+    const next = { ...limits };
+    // 空串 / 非数字表示「删掉这项覆盖，回到默认」；Number('') 是 0，必须先判空串。
+    const n = Number(raw);
+    if (raw.trim() === '' || !Number.isFinite(n)) delete next[key];
+    else next[key] = n;
+    onChange(next);
+  }
+  function onReset(key: LimitKey) {
+    const next = { ...limits };
+    delete next[key];
+    onChange(next);
+  }
+  function resetGroup(defs: LimitDef[]) {
+    const next = { ...limits };
+    for (const d of defs) delete next[d.key];
+    onChange(next);
+  }
+
+  return (
+    <div className="mt-3 flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+        <span>共 {groups.reduce((n, g) => n + g.items.length, 0)} 项可调，已改 {changedCount} 项</span>
+        <button type="button" onClick={() => onChange({})}
+          className="rounded border px-2 py-1">全部恢复默认</button>
+      </div>
+
+      {groups.map(g => {
+        const changed = g.items.filter(d => limitOf(limits, d.key) !== d.fallback).length;
+        const isServer = g.items[0]?.scope === 'server';
+        return (
+          <details key={g.group} className="rounded border px-3 py-2">
+            <summary className="cursor-pointer text-sm">
+              {g.group} · {g.items.length} 项
+              {changed > 0 && <span className="ml-2 text-xs text-amber-600 dark:text-amber-400">已改 {changed} 项</span>}
+            </summary>
+            <div className="mt-2">
+              {isServer && (
+                <p className="mb-2 text-xs leading-relaxed text-zinc-400">
+                  这一组是服务端进程级全局状态，不能随请求体走：否则任何访客都能构造请求放大自己的限流。
+                  请在下面调好，复制环境变量文本填到 .env.local 或托管平台的环境变量面板，重启后生效。
+                </p>
+              )}
+              {g.items.map(d => (
+                <LimitRow key={d.key} def={d} limits={limits} onSet={onSet} onReset={onReset} />
+              ))}
+              <div className="mt-2 flex flex-wrap items-center gap-2">
+                {changed > 0 && (
+                  <button type="button" onClick={() => resetGroup(g.items)}
+                    className="rounded border px-2 py-1 text-xs text-zinc-500">本组恢复默认</button>
+                )}
+                {isServer && (
+                  <button type="button"
+                    onClick={() => { void navigator.clipboard?.writeText(envText); }}
+                    className="rounded border px-2 py-1 text-xs text-zinc-500">复制环境变量文本</button>
+                )}
+              </div>
+              {isServer && <pre className="mt-2 overflow-x-auto rounded bg-zinc-50 p-2 text-xs dark:bg-zinc-900">{envText}</pre>}
+            </div>
+          </details>
+        );
+      })}
+    </div>
   );
 }
 
@@ -390,12 +523,26 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* ④ 保存 / 导入导出 / 清空 */}
+      {/* ④ 限制与预算：所有写死的数值上限都在这里调 */}
+      <section className="mt-6 rounded border p-4">
+        <h2 className="text-base font-medium">限制与预算 · 最大自由度</h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          项目里所有「写死的数」都登记在 lib/limits.ts：默认值与改造前完全一致，不改就是原行为。
+          每项都给了比默认值宽得多的允许区间，区间内随便调，越界会在保存时自动夹回边界，不会让功能坏掉。
+          「随请求生效」的项在保存后下一次发消息就生效；「仅本机」的项立刻影响这台浏览器的界面；
+          「服务端环境变量」那组需要复制文本到部署环境后重启。
+        </p>
+        <LimitsPanel limits={settings.limits}
+          onChange={next => setSettings(prev => ({ ...prev, limits: next }))} />
+      </section>
+
+      {/* ⑤ 保存 / 导入导出 / 清空 */}
       <section className="mt-6 rounded border p-4">
         <h2 className="text-base font-medium">保存到本机</h2>
         <p className="mt-1 text-xs leading-relaxed text-zinc-400">
           编辑只改页面里的临时状态，点「保存」才会写回 localStorage；返回聊天页后重新读取即生效。
           目前有 {tunedCount} 家单独设置了上下文预算（默认 {DEFAULT_CONTEXT_BUDGET} 字符），
+          已调整 {Object.keys(settings.limits).length} 项限制；
           聊天页的「预算预演」与服务端真实裁剪会用同一份值。
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">

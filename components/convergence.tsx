@@ -106,11 +106,19 @@ function Claims({ title, claims }: { title: string; claims: string[] }) {
  * ConvergenceView({ parts })：对外唯一的组件。
  * parts 直接传一条助手消息的全部片段，组件内部自己判断该不该显示。
  */
-export function ConvergenceView({ parts }: { parts: UIMessage['parts'] }) {
+export function ConvergenceView({ parts, maxItems, claimChars }: {
+  parts: UIMessage['parts'];
+  /** 可选：设置页可调的「收敛清单最多几条 / 每条观点字数」，默认沿用自己的常量 */
+  maxItems?: number;
+  claimChars?: number;
+}) {
   // 流式输出时 parts 每流出几个字都会变，用 useMemo 避免反复解析同一份清单；
   // 计算量本来就只是几十行文本的遍历，这里主要是保持与 evidence.tsx 一致的写法。
   const turns = useMemo(() => extractTurns(parts), [parts]);
-  const report = useMemo(() => convergenceFromTurns(turns), [turns]);
+  const report = useMemo(
+    () => convergenceFromTurns(turns, undefined, maxItems, claimChars),
+    [turns, maxItems, claimChars],
+  );
 
   // 普通聊天：没有圆桌片段，整块不显示
   if (turns.length === 0) return null;

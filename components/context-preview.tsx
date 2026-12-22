@@ -64,6 +64,12 @@ type Props = {
    * 所以显示的数字与真会发生的裁剪完全一致。
    */
   budget?: number;
+  /**
+   * 可选：钉住消息生效的条数 / 字符上限（设置页可调，默认与服务端一致）。
+   * 和服务端 /api/chat 传给 truncate 的是同一组值，预演才不会说谎。
+   */
+  maxPinned?: number;
+  pinnedChars?: number;
 };
 
 /** 把一条消息压成一行摘要：合并空白、截前 42 字，方便在折叠区里快速辨认 */
@@ -73,7 +79,10 @@ function excerpt(message: UIMessage): string {
   return text.length > 42 ? `${text.slice(0, 42)}…` : text;
 }
 
-export function ContextPreview({ messages, draft, disabled = false, budget = MAX_CONTEXT_CHARS }: Props) {
+export function ContextPreview({
+  messages, draft, disabled = false, budget = MAX_CONTEXT_CHARS,
+  maxPinned = MAX_PINNED_MESSAGES, pinnedChars = PINNED_CHAR_LIMIT,
+}: Props) {
   // 有没有正在输入的草稿：决定要不要补假想消息，也决定文案里要不要写「含本轮输入」。
   // 没有草稿却写「含本轮输入」会让人以为多算了一条，属于会误导的假信息，必须区分。
   const hasDraft = draft.trim().length > 0;
@@ -90,8 +99,8 @@ export function ContextPreview({ messages, draft, disabled = false, budget = MAX
     const next: UIMessage[] = text
       ? [...messages, { id: '__draft__', role: 'user', parts: [{ type: 'text', text }] }]
       : messages;
-    return previewContext(next, budget);
-  }, [messages, draft, budget]);
+    return previewContext(next, budget, maxPinned, pinnedChars);
+  }, [messages, draft, budget, maxPinned, pinnedChars]);
 
   // 圆桌 / 分工指派：明确写清「不适用」，比显示一份错的预算表更诚实。
   if (disabled) {
@@ -139,7 +148,7 @@ export function ContextPreview({ messages, draft, disabled = false, budget = MAX
         只估算历史消息正文，不含系统指令、工具结果和知识库资料；tokens 为粗略估算，真实用量看消息下方的用量栏。
         裁剪规则与服务端共用同一份 truncate()，这里的保留 / 丢弃就是真会发生的。
         <br />
-        钉住的消息无视预算优先保留，最多 {MAX_PINNED_MESSAGES} 条、合计 {PINNED_CHAR_LIMIT} 字符（较新的优先）；
+        钉住的消息无视预算优先保留，最多 {maxPinned} 条、合计 {pinnedChars} 字符（较新的优先）；
         超出上限，或某条钉住的助手消息正好落在开头（不能让历史以 assistant 开头），仍会被剔除。
       </p>
 
