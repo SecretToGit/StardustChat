@@ -57,6 +57,13 @@ type Props = {
    * 由那边自己组装提示词，根本不走 /api/chat 的裁剪，显示预演反而误导。
    */
   disabled?: boolean;
+  /**
+   * 可选：这家的上下文预算（字符）。设置页给用户自带厂商单独设了上限时，
+   * 由调用方传进来；不传就用项目默认值 MAX_CONTEXT_CHARS。
+   * 预演与服务端 /api/chat 的 truncate 共用同一份 previewContext / budget，
+   * 所以显示的数字与真会发生的裁剪完全一致。
+   */
+  budget?: number;
 };
 
 /** 把一条消息压成一行摘要：合并空白、截前 42 字，方便在折叠区里快速辨认 */
@@ -66,7 +73,7 @@ function excerpt(message: UIMessage): string {
   return text.length > 42 ? `${text.slice(0, 42)}…` : text;
 }
 
-export function ContextPreview({ messages, draft, disabled = false }: Props) {
+export function ContextPreview({ messages, draft, disabled = false, budget = MAX_CONTEXT_CHARS }: Props) {
   // 有没有正在输入的草稿：决定要不要补假想消息，也决定文案里要不要写「含本轮输入」。
   // 没有草稿却写「含本轮输入」会让人以为多算了一条，属于会误导的假信息，必须区分。
   const hasDraft = draft.trim().length > 0;
@@ -83,8 +90,8 @@ export function ContextPreview({ messages, draft, disabled = false }: Props) {
     const next: UIMessage[] = text
       ? [...messages, { id: '__draft__', role: 'user', parts: [{ type: 'text', text }] }]
       : messages;
-    return previewContext(next);
-  }, [messages, draft]);
+    return previewContext(next, budget);
+  }, [messages, draft, budget]);
 
   // 圆桌 / 分工指派：明确写清「不适用」，比显示一份错的预算表更诚实。
   if (disabled) {
@@ -128,7 +135,7 @@ export function ContextPreview({ messages, draft, disabled = false }: Props) {
         />
       </div>
       <p className="mt-2 leading-relaxed">
-        预算 {MAX_CONTEXT_CHARS} 字符，当前占 {used}%（{preview.keptChars} 字符，丢弃 {preview.droppedChars} 字符）。
+        预算 {preview.budget} 字符，当前占 {used}%（{preview.keptChars} 字符，丢弃 {preview.droppedChars} 字符）。
         只估算历史消息正文，不含系统指令、工具结果和知识库资料；tokens 为粗略估算，真实用量看消息下方的用量栏。
         裁剪规则与服务端共用同一份 truncate()，这里的保留 / 丢弃就是真会发生的。
         <br />

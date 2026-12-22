@@ -346,6 +346,16 @@ export function tavilyKeyFor(payload: ByokPayload): string {
   return payload.tavilyApiKey;
 }
 
+/**
+ * budgetOfSettings(settings, id)：给聊天页「预算预演」用的同源预算值。
+ * 为什么不能直接拿 byokForRequest 的结果算：那个函数只挑「有 key」的厂商，
+ * 而「只改上下文上限、沿用环境变量旧 key」的配置没有 key 却依然该生效。
+ * 这里直接用整份已清洗的设置查，和 cleanByokPayload 后的服务端口径一致。
+ */
+export function budgetOfSettings(settings: UserSettings, id: string): number {
+  return contextBudgetFor({ providers: settings.providers, tavilyApiKey: '' }, id);
+}
+
 // ── 设置的导入 / 导出 ───────────────────────────────────────
 
 /**

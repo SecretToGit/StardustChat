@@ -124,6 +124,13 @@ import {
 // 「发送前一眼」：不展开的一行总览，纯展示组件，零状态、零请求。
 // 放在上下文预算明细上方：先扫一眼关键数字，想看丢弃了哪几条再点开明细。
 import { SendGlance } from '@/components/send-glance';
+// BYOK（用户自带密钥）的纯逻辑层：读本机设置、合并厂商清单、生成最小请求体、算上下文预算。
+// 它是零依赖纯函数，浏览器 import 安全；本页只负责「读 localStorage + 把配置放进请求体」，
+// 清洗规则与服务端 /api/* 用的是同一份，不会出现前后端口径不一致。
+import {
+  cleanSettings, mergeProviderOptions, byokForRequest, budgetOfSettings,
+  SETTINGS_KEY, type UserSettings,
+} from '@/lib/byok';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -599,13 +606,31 @@ function downloadText(filename: string, content: string, mime: string) {
 }
 
 /**
+ * readSettings()：读设置页存在本机 localStorage 的那份配置，并当场按白名单清洗。
+ * 只在副作用 / 事件回调里调用（不出现在渲染期，符合 react-hooks/purity）。
+ * 读不到、格式坏了都回一份空设置，绝不抛异常、绝不让页面白屏。
+ * 它是纯前端动作：不新增任何网络请求，也不会把密钥发到别处。
+ */
+function readSettings(): UserSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    return cleanSettings(raw ? JSON.parse(raw) : null);
+  } catch {
+    return cleanSettings(null);
+  }
+}
+
+/**
  * Home()：整个页面组件。Next.js 会把 app/page.tsx 的默认导出渲染成首页 "/"。
  * 下面先声明一堆状态和副作用，最后 return 一段 JSX（长得像 HTML 的界面描述）。
  */
 export default function Home() {
   // ── 状态（值一变，界面就重新渲染）──────────────────────
   const [input, setInput] = useState('');                    // 输入框里当前的文字
-  const [options, setOptions] = useState<ModelOption[]>([]); // 可用的厂商列表
+  const [options, setOptions] = useState<ModelOption[]>([]); // 可用的厂商列表（服务端清单 + 用户自定义厂商）
+  // BYOK：设置页存在本机的厂商 / Tavily 配置。初始值给一份干净的空设置，
+  // 真正读 localStorage 放在下面的 useEffect 里（浏览器 API 不能出现在渲染期）。
+  const [settings, setSettings] = useState<UserSettings>(() => cleanSettings(null));
   const [selected, setSelected] = useState('deepseek');       // 下拉框当前选中的厂商
   const [preset, setPreset] = useState(DEFAULT_PRESET_ID);     // 选中的角色（只影响之后新发的消息）
   // 运行模式：'chat' = 普通聊天，'research' = 深度研究（后端会先查证再回答）。
@@ -650,23 +675,53 @@ export default function Home() {
   const stickRef = useRef(true);                   // 用户是否「贴着底部」看（往上翻历史时不要强行拉回去）
 
   /**
-   * 副作用 ①：页面一打开，去 /api/models 问「哪些厂商能用」。
+   * 副作用 ①：页面一打开，读本机设置 + 去 /api/models 问「哪些厂商能用」，再合并成一份清单。
    * 依赖数组是 []，表示只在组件第一次挂载时跑一次。
    * .then / .catch 里的 setState 在回调中，符合 lint 规则。
-   * 请求失败时给个兜底项，保证页面至少还能发消息，不至于白屏。
+   *
+   * 【BYOK 的关键】mergeProviderOptions 把设置页里「用户自己加的 / 覆盖的厂商」并进服务端清单，
+   * 结果仍然只有 id / label / configured 三个字段，不含密钥。
+   * 下拉框、圆桌候选、功能 2 的会话配置白名单都吃这份 options，
+   * 所以新加的厂商会自动「同步加入圆桌」，不需要任何额外接口。
+   *
+   * storage 事件：设置页在另一个标签保存时，本页也重新读一次并合并，
+   * 不用手动刷新。只在「设置真的被改动」时触发，不会增加常规请求。
    */
   useEffect(() => {
+    const local = readSettings();
+    // 和项目里其它恢复类副作用一样，把 setState 包进 queueMicrotask：
+    // ESLint 禁止在 effect 同步体里 setState（会造成级联渲染），
+    // 放到微任务回调里既符合规则，也仍然是「挂载后立刻」发生。
+    queueMicrotask(() => setSettings(local));
+    // 合并逻辑只写一遍，首屏和 storage 事件共用，避免两边规则漂移。
+    const mergeList = (list: ModelOption[]) =>
+      mergeProviderOptions(list, local.providers).filter(m => m.configured);
+
     fetch('/api/models')
       .then(r => r.json())
       .then((list: ModelOption[]) => {
-        const usable = list.filter(m => m.configured);   // 只留配好 key 的
+        const usable = mergeList(list);
         setOptions(usable);
         if (usable.length > 0) setSelected(usable[0].id); // 默认选中第一个
         // 圆桌默认勾选前两家：一打开开关就能用，不用先手动点两下。
         // 不足两家时是空数组，界面会提示「至少需要 2 家」并禁用发送。
         setRtModels(usable.slice(0, 2).map(m => m.id));
       })
-      .catch(() => setOptions([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }]));
+      .catch(() => setOptions(mergeList([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }])));
+
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== SETTINGS_KEY) return;
+      const fresh = readSettings();
+      setSettings(fresh);
+      fetch('/api/models')
+        .then(r => r.json())
+        .then((list: ModelOption[]) => {
+          setOptions(mergeProviderOptions(list, fresh.providers).filter(m => m.configured));
+        })
+        .catch(() => { /* 接口暂不可用就先保留现有清单 */ });
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
   }, []);
 
   /**
@@ -1038,13 +1093,33 @@ export default function Home() {
     const rtBody = roundtableOn && rtModels.length >= 2
       ? { roundtable: { models: rtModels, rounds: rtRounds, mode: rtMode } }
       : {};
-    void sendMessage({ text }, { body: { model: selected, preset, mode, ...rtBody } });
+    // byok 随 body 一起走：transport 的 prepareSendMessagesRequest 会把 body 原样带上
+    // （普通聊天）或摊平后带上（圆桌改道），服务端再按同一份纯函数清洗。
+    void sendMessage({ text }, { body: {
+      model: selected, preset, mode,
+      byok: byokForRequest(settings, byokIds()),
+      ...rtBody,
+    } });
 
     setInput('');
     setSessions(prev => prev.map(s => s.id === activeId
       ? { ...s, title: s.title === '新会话' ? titleOf(text) : s.title, updatedAt: Date.now() }
       : s));
   }
+  /**
+   * byokIds()：本次请求「可能用到」的厂商代号，用来生成最小 BYOK 请求体。
+   * 普通聊天 = 选中的这家 + 清单前 3 家（服务端降级最多试 3 家，见 lib/fallback.ts）；
+   * 圆桌     = 选中的这家 + 参与讨论的几家。
+   * 只是从已有状态算出来的派生值，不需要 useState；Set 去重避免同一家带两遍。
+   * 目的是「只带用得到的 key」，不把设置页里所有密钥一股脑发到服务端。
+   */
+  function byokIds(): string[] {
+    const ids = roundtableOn && rtModels.length >= MIN_MODELS
+      ? [selected, ...rtModels]
+      : [selected, ...options.slice(0, 3).map(o => o.id)];
+    return [...new Set(ids)];
+  }
+
   /**
    * retry()：点「重试」时触发。
    * regenerate() 会丢掉最后一条助手消息（如果失败时压根没生成出助手消息，
@@ -1067,7 +1142,13 @@ export default function Home() {
     const rtBody = roundtableOn && rtModels.length >= 2
       ? { roundtable: { models: rtModels, rounds: rtRounds, mode: rtMode } }
       : {};
-    void regenerate({ body: { model: selected, preset, mode, ...rtBody } });
+    // 和 submit() 完全同一份写法：重发也必须带 byok，
+    // 否则「同一条消息，重试后变成没配 key 的厂商」这种错位就会出现。
+    void regenerate({ body: {
+      model: selected, preset, mode,
+      byok: byokForRequest(settings, byokIds()),
+      ...rtBody,
+    } });
   }
   /**
    * copyMessage(message)：把一条助手消息的纯文本复制到剪贴板。
@@ -1574,6 +1655,13 @@ export default function Home() {
           </p>
         </details>
 
+        {/* 设置页入口：BYOK 的密钥与厂商配置全在 /settings，做成单独页面，
+            不往 Home() 里堆一堆表单状态。整页导航回来时会重新读一次本机设置。 */}
+        <a href="/settings"
+          className="mt-1 rounded border px-2 py-1 text-center text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800">
+          设置 · 密钥与模型
+        </a>
+
       </aside>
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
@@ -1836,7 +1924,11 @@ export default function Home() {
               真的会走圆桌时显示「不适用」，而不是给一份用不上的裁剪数字。 */}
           <SendGlance messages={messages} draft={input} sessionTokens={sessionTotal.total}
             lastMeta={lastMeta} disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
+          {/* budget：设置页给这家单独设的上下文上限。不传时组件用项目默认值，
+              传了以后预演和服务端 /api/chat 的 truncate 用的是同一个数字，
+              不会出现「界面说保留 3 条、服务端却裁成 2 条」的假信息。 */}
           <ContextPreview messages={messages} draft={input}
+            budget={budgetOfSettings(settings, selected)}
             disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
           <div className="flex gap-2">
             {/* aria-label 给读屏软件一个控件名：placeholder 在部分读屏里不会被当成名字。

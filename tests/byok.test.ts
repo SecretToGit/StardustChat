@@ -19,6 +19,7 @@ import {
   contextBudgetFor,
   outputTokensFor,
   tavilyKeyFor,
+  budgetOfSettings,
   exportSettings,
   parseSettingsImport,
   DEFAULT_CONTEXT_BUDGET,
@@ -218,6 +219,14 @@ test('内置厂商只改参数、不填 key 时，参数照样生效且仍走环
   assert.equal(providerOverride(p, 'deepseek'), null);   // 不该抢走环境变量的 key
   assert.equal(contextBudgetFor(p, 'deepseek'), 8000);  // 但预算要用用户设的
   assert.equal(outputTokensFor(p, 'deepseek'), 2048);
+});
+
+test('预算预演与服务端同源：只改参数、没填 key 也能取到用户设的预算', () => {
+  const s = cleanSettings({
+    providers: [{ id: 'deepseek', label: 'DeepSeek', apiKey: '', baseURL: '', model: '', contextBudget: 8000, maxOutputTokens: 0, enabled: true }],
+  });
+  assert.equal(budgetOfSettings(s, 'deepseek'), 8000);
+  assert.equal(budgetOfSettings(s, 'tencent'), DEFAULT_CONTEXT_BUDGET);
 });
 
 test('停用的配置不参与任何取值', () => {

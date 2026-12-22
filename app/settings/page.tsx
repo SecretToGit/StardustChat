@@ -1,0 +1,431 @@
+'use client';
+
+/**
+ * ============================================================
+ * 文件：app/settings/page.tsx —— 设置页 /settings（BYOK 的操作台）
+ * ============================================================
+ *
+ * 【这个页面是干什么的】
+ * 项目现在是一个「AI 壳」：要付费的服务都由使用者自己提供密钥。
+ * 这个页面就是填这些东西的地方：
+ *   ① 联网搜索 / 网页抓取用的 Tavily key
+ *   ② 内置 6 家厂商的覆盖配置（换 key、换接口地址、换模型名、调上下文上限）
+ *   ③ 自己新增厂商（名称 + 接口地址 + 模型名 + key + 参数）
+ *
+ * 【密钥存哪、会不会泄露】
+ * 全部只存**当前浏览器**的 localStorage（键名 SETTINGS_KEY），不上传、不写服务端文件。
+ * 发消息时，聊天页只会把「本次可能用到的那几家」放进请求体发给自己的服务端，
+ * 由 lib/byok.ts 的 byokForRequest() 挑；服务端清洗后直接用，不写日志、不进账本、
+ * 不进响应头、不回显、不进导出文件（见 lib/models.ts 的新红线注释）。
+ * 界面上永远只显示后四位掩码（maskKey），输入框用 password 类型，
+ * placeholder 写「当前：****1234，留空表示不修改」，绝不把已存的明文填回输入框。
+ *
+ * 【为什么新增厂商只用「地址 + 模型名 + key」三项】
+ * 绝大多数厂商都提供 OpenAI 兼容接口，@ai-sdk/openai-compatible 是万能适配器：
+ * 换个 baseURL 就能接，不必为每家单独装一个 SDK 包。
+ * 所以「添加不同厂家的 key」和「同步加入圆桌」都不需要改注册表代码 ——
+ * 保存后回聊天页，新厂商会出现在下拉框和多模型协作的候选里。
+ *
+ * 【为什么不引新依赖、不用 UI 库】
+ * 折叠一律用原生 <details>，样式沿用项目的 Tailwind + zinc 色系，
+ * 保持「零额外请求、不碰主链路」的一贯做法；UI 美化是后面单独的一轮工作。
+ */
+
+// useEffect：组件显示出来之后才去读 localStorage（浏览器 API 不能写在渲染期）。
+// useRef：拿到隐藏的「选择文件」输入框，用按钮间接触发它。
+// useState：页面自己要记的几份状态。
+import { useEffect, useRef, useState } from 'react';
+// Link：Next.js 官方的页面间导航组件。用 <a href="/"> 会被 ESLint 的
+// no-html-link-for-pages 规则拦下，且整页刷新会丢掉客户端状态；Link 走客户端路由。
+import Link from 'next/link';
+import {
+  cleanSettings,
+  maskKey,
+  isCustomId,
+  mergeProviderOptions,
+  exportSettings,
+  parseSettingsImport,
+  SETTINGS_KEY,
+  BUILTIN_IDS,
+  MAX_PROVIDERS,
+  MIN_CONTEXT_BUDGET,
+  MAX_CONTEXT_BUDGET,
+  MIN_OUTPUT_TOKENS,
+  MAX_OUTPUT_TOKENS,
+  DEFAULT_CONTEXT_BUDGET,
+  type UserSettings,
+  type ProviderSetting,
+} from '@/lib/byok';
+
+/** 内置 6 家在界面上的中文名，和 lib/models.ts 的 MODELS 表一致 */
+const BUILTIN_LABELS: Record<string, string> = {
+  openai: 'OpenAI',
+  anthropic: 'Anthropic',
+  google: 'Google',
+  deepseek: 'DeepSeek',
+  compat: '兼容端点',
+  tencent: '腾讯云',
+};
+
+/**
+ * downloadText：纯前端下载，不需要服务端接口。
+ * 字符串 → Blob（内存里的文件）→ 临时地址 → 隐藏的 <a download> 点一下 → 释放内存。
+ * 和聊天页导出会话用的是同一套写法，这里复制一份是为了设置页不依赖首页组件。
+ */
+function downloadText(filename: string, content: string) {
+  const blob = new Blob([content], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+/**
+ * ProviderCard：一家厂商的编辑卡片（纯展示组件，自己不存状态）。
+ * 内置与自定义共用同一张卡，区别只在于「能不能改名字 / 能不能删除」。
+ *
+ * 【为什么用 defaultValue 而不是 value】
+ * 密钥输入框刻意**不受控**：value 不绑明文（否则等于把已存的 key 回显到界面上），
+ * defaultValue="" 让浏览器自己保管用户正在敲的字，onChange 时再写回父组件的 state。
+ * 留空表示「不改这把 key」，placeholder 里显示当前掩码就是这个意思。
+ */
+function ProviderCard({
+  item, builtin, onChange, onRemove,
+}: {
+  item: ProviderSetting;
+  builtin: boolean;
+  onChange: (next: ProviderSetting) => void;
+  onRemove: (id: string) => void;
+}) {
+  // patch：只改一个字段，其余字段原样保留。展开语法 {...item, ...p} 会造一份新对象，
+  // React 靠「对象换了」才能发现变化并重渲染，直接改 item.xxx 是不行的。
+  const patch = (p: Partial<ProviderSetting>) => onChange({ ...item, ...p });
+  // 数字输入框的值可能是空串或非法数字，Number('') 是 0，交给纯函数层去夹范围，
+  // 这里只做最简单的转换，不重复写一套校验规则。
+  const num = (v: string) => Number(v);
+
+  return (
+    <details className="rounded border px-3 py-2 text-sm">
+      <summary className="cursor-pointer">
+        {builtin ? BUILTIN_LABELS[item.id] : (item.label || item.id)}
+        <span className="ml-2 text-xs text-zinc-400">{maskKey(item.apiKey)}</span>
+        {!item.enabled && <span className="ml-2 text-xs text-amber-600 dark:text-amber-400">· 已停用</span>}
+      </summary>
+
+      <div className="mt-3 flex flex-col gap-2">
+        {/* 自定义厂商要显示名；内置厂商的名字由注册表决定，这里不允许改，避免两边对不上 */}
+        {!builtin && (
+          <label className="flex flex-col gap-1 text-xs text-zinc-500">
+            显示名
+            <input value={item.label} onChange={e => patch({ label: e.target.value })}
+              placeholder="例如：我的中转站" maxLength={40}
+              className="rounded border px-2 py-1 text-sm" />
+          </label>
+        )}
+
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          API key（留空表示不修改，当前 {maskKey(item.apiKey)}）
+          <input type="password" defaultValue="" onChange={e => patch({ apiKey: e.target.value })}
+            placeholder={item.apiKey ? `当前：${maskKey(item.apiKey)}` : '还没填 key'}
+            autoComplete="off" className="rounded border px-2 py-1 text-sm" />
+        </label>
+
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          接口地址 baseURL（内置厂商留空 = 用官方 SDK 自带地址）
+          <input value={item.baseURL} onChange={e => patch({ baseURL: e.target.value })}
+            placeholder="https://api.example.com/v1" maxLength={300}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          模型名（留空 = 用注册表保底名或环境变量）
+          <input value={item.model} onChange={e => patch({ model: e.target.value })}
+            placeholder="例如：gpt-4o-mini" maxLength={120}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+
+        <div className="flex flex-wrap gap-3">
+          <label className="flex flex-col gap-1 text-xs text-zinc-500">
+            上下文上限（字符，{MIN_CONTEXT_BUDGET}~{MAX_CONTEXT_BUDGET}）
+            <input type="number" value={item.contextBudget} min={MIN_CONTEXT_BUDGET} max={MAX_CONTEXT_BUDGET}
+              onChange={e => patch({ contextBudget: num(e.target.value) })}
+              className="w-40 rounded border px-2 py-1 text-sm" />
+          </label>
+          <label className="flex flex-col gap-1 text-xs text-zinc-500">
+            单次最大输出 token（0 = 用服务端默认值）
+            <input type="number" value={item.maxOutputTokens} min={0} max={MAX_OUTPUT_TOKENS}
+              onChange={e => patch({ maxOutputTokens: num(e.target.value) })}
+              className="w-40 rounded border px-2 py-1 text-sm" />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-1">
+            <input type="checkbox" checked={item.enabled}
+              onChange={e => patch({ enabled: e.target.checked })} />
+            启用（关掉可保留配置但暂时不用）
+          </label>
+          {!builtin && (
+            <button type="button" onClick={() => onRemove(item.id)}
+              className="rounded border px-2 py-1 text-zinc-500 hover:text-red-600 dark:hover:text-red-400">
+              删除这家
+            </button>
+          )}
+        </div>
+        <p className="text-xs leading-relaxed text-zinc-400">
+          上限范围由 lib/byok.ts 统一夹住：输出 token 最小 {MIN_OUTPUT_TOKENS}、默认上下文 {DEFAULT_CONTEXT_BUDGET} 字符。
+          上下文预算同时影响聊天页的「预算预演」与服务端的真实裁剪，两边共用一份纯函数。
+        </p>
+      </div>
+    </details>
+  );
+}
+
+/** 设置页组件本身。Next.js 会把这个默认导出渲染成 /settings 路由 */
+export default function SettingsPage() {
+  // 整份设置。初始值给一份干净的空设置，真正的读取放在 useEffect 里，
+  // 因为 localStorage 是浏览器 API，不能在服务端渲染 / 渲染期直接碰。
+  const [settings, setSettings] = useState<UserSettings>(() => cleanSettings(null));
+  // 一句中文提示，存/导入/清空后告诉用户结果，3 秒后自动消失
+  const [hint, setHint] = useState('');
+  // 导出时是否包含明文密钥：默认 false（脱敏导出更安全）
+  const [withKeys, setWithKeys] = useState(false);
+  // 隐藏的文件选择框，由「导入设置」按钮触发
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  /** 显示一句提示，3 秒后清掉；不弹窗打断操作 */
+  function say(text: string) {
+    setHint(text);
+    window.setTimeout(() => setHint(''), 3000);
+  }
+
+  /** 副作用 ①：页面显示后读一次本机设置，仍走 cleanSettings 全流程清洗 */
+  useEffect(() => {
+    // 整段包进 queueMicrotask：ESLint 禁止在 effect 同步体里 setState，
+    // 放到微任务回调里符合规则，同时也是「页面显示后立刻读取」。
+    queueMicrotask(() => {
+      try {
+        const raw = localStorage.getItem(SETTINGS_KEY);
+        setSettings(cleanSettings(raw ? JSON.parse(raw) : null));
+      } catch {
+        setSettings(cleanSettings(null));
+      }
+    });
+  }, []);
+
+  /**
+   * upsert：新增或替换一家厂商的配置。
+   * 这里刻意**不**调用 cleanSettings —— 用户刚点「添加厂商」时地址、模型名还没填完，
+   * 一洗就会把这张还没填好的卡丢掉。清洗统一留到「保存」与「请求体」两处做。
+   */
+  function upsert(next: ProviderSetting) {
+    setSettings(prev => ({
+      ...prev,
+      providers: [...prev.providers.filter(p => p.id !== next.id), next],
+    }));
+  }
+
+  /** remove：从列表里删掉一家（只改本机 state，点保存才写回 localStorage） */
+  function remove(id: string) {
+    setSettings(prev => ({ ...prev, providers: prev.providers.filter(p => p.id !== id) }));
+  }
+
+  /** 添加一家自定义厂商：给一个合法代号与一组可直接改的默认值 */
+  function addProvider() {
+    if (settings.providers.length >= MAX_PROVIDERS) {
+      say(`最多 ${MAX_PROVIDERS} 家，先删掉不用的再添加。`);
+      return;
+    }
+    // Date.now().toString(36) 是小写字母 + 数字，符合 cleanId 的「只允许 [a-z0-9-]」。
+    // 放在点击回调里调用，不在渲染期，符合 react-hooks/purity 规则。
+    const id = `custom-${Date.now().toString(36)}`;
+    upsert({
+      id,
+      label: '新厂商',
+      baseURL: 'https://api.example.com/v1',
+      model: 'model-name',
+      apiKey: '',
+      contextBudget: DEFAULT_CONTEXT_BUDGET,
+      maxOutputTokens: 0,
+      enabled: true,
+    });
+    say('已添加一张空白厂商卡，填好地址、模型名与 key 后点保存。');
+  }
+
+  /** 保存：先按白名单洗一遍再写 localStorage，坏字段当场被丢掉 */
+  function save() {
+    const cleaned = cleanSettings(settings);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(cleaned));
+      setSettings(cleaned);   // 让界面显示「清洗后真正存下」的样子
+      // base 传空数组，所以数出来的是「自定义厂商」的可用数；内置覆盖项也已保存，
+      // 只是它们走注册表清单，不在这份计数里。文案如实分开说，不凑一个含糊的数字。
+      const usable = mergeProviderOptions([], cleaned.providers).filter(m => m.configured);
+      say(`已保存到本机浏览器：${usable.length} 家自定义厂商可用（内置覆盖项也已保存），返回聊天页即生效。`);
+    } catch {
+      say('保存失败：浏览器可能禁用了 localStorage。');
+    }
+  }
+
+  /** 导出：默认脱敏；勾选后才带明文，按钮旁写明风险 */
+  function exportFile() {
+    downloadText('stardust-settings.json', exportSettings(settings, withKeys));
+    say(withKeys ? '已导出含明文密钥的文件，请务必保管好，不要分享。' : '已导出脱敏设置（不含密钥）。');
+  }
+
+  /** 导入：只读文本 + 纯函数清洗，坏文件给中文提示，不白屏 */
+  async function importFile(file: File) {
+    try {
+      const parsed = parseSettingsImport(await file.text());
+      if (!parsed) { say('导入失败：不是本应用导出的设置文件。'); return; }
+      setSettings(parsed);
+      say('已读入设置，检查后点「保存」才会写回本机。');
+    } catch {
+      say('导入失败：文件读不出来。');
+    }
+  }
+
+  /** 清空：只清内存里的 state，点保存才真正写回，避免误触直接丢数据 */
+  function clearAll() {
+    setSettings(cleanSettings(null));
+    say('已清空编辑区，点「保存」后才会写回本机。');
+  }
+
+  // 内置 6 家：从注册表名单生成「已有覆盖」或「空白覆盖」的卡，
+  // 空白卡不写进 state，只在界面上临时显示，用户填了任意字段才 upsert。
+  // 这样默认设置页不会一打开就往 localStorage 塞 6 条空配置。
+  const builtins = BUILTIN_IDS.map(id => {
+    const found = settings.providers.find(p => p.id === id);
+    return found ?? {
+      id,
+      label: BUILTIN_LABELS[id],
+      baseURL: '',
+      model: '',
+      apiKey: '',
+      contextBudget: DEFAULT_CONTEXT_BUDGET,
+      maxOutputTokens: 0,
+      enabled: true,
+    } satisfies ProviderSetting;
+  });
+  const customs = settings.providers.filter(p => isCustomId(p.id));
+  // 有多少家偏离了默认预算，如实报数，不编造「当前选中厂商」这种设置页并不知道的信息。
+  const tunedCount = settings.providers.filter(p => p.contextBudget !== DEFAULT_CONTEXT_BUDGET).length;
+
+  return (
+    <main className="mx-auto max-w-3xl p-6">
+      <div className="flex items-center justify-between">
+        <h1 className="text-xl font-semibold">设置 · 密钥与模型</h1>
+        <Link href="/" className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+          ← 返回聊天
+        </Link>
+      </div>
+
+      <p className="mt-3 text-sm leading-relaxed text-zinc-500">
+        这个项目是一个 AI 壳：模型调用与联网搜索的费用都由你自己的密钥承担。
+        密钥只保存在当前浏览器的 localStorage，发消息时只把本次用到的那几家随请求发给自己的服务端；
+        服务端不写日志、不进证据账本、不进响应头、不进导出文件。界面只显示后四位掩码。
+        环境变量里的旧 key 仍然作为兜底：这里没填的项照旧工作。
+      </p>
+
+      {/* ① Tavily：联网搜索与网页抓取共用一把 key */}
+      <section className="mt-6 rounded border p-4">
+        <h2 className="text-base font-medium">联网搜索（Tavily）</h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          给「联网搜索」与「网页正文抓取」两个工具用。不填则回退服务端环境变量 TAVILY_API_KEY；
+          两处都没有时，模型调用工具会得到一句中文提示，不会让整条回答崩掉。
+        </p>
+        <label className="mt-3 flex flex-col gap-1 text-xs text-zinc-500">
+          Tavily API key（当前 {maskKey(settings.tavilyApiKey)}）
+          <input type="password" defaultValue="" autoComplete="off"
+            onChange={e => setSettings(prev => ({ ...prev, tavilyApiKey: e.target.value }))}
+            placeholder={settings.tavilyApiKey ? `当前：${maskKey(settings.tavilyApiKey)}` : 'tvly-…'}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+        {settings.tavilyApiKey && (
+          <button type="button" onClick={() => setSettings(prev => ({ ...prev, tavilyApiKey: '' }))}
+            className="mt-2 rounded border px-2 py-1 text-xs text-zinc-500">清除这把 key</button>
+        )}
+      </section>
+
+      {/* ② 内置 6 家的覆盖配置 */}
+      <section className="mt-6 rounded border p-4">
+        <h2 className="text-base font-medium">内置厂商 · 覆盖配置</h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          只填要改的项即可：换一把 key、把官方地址换成中转站、换个模型名，或单独调上下文上限。
+          留空表示沿用注册表 / 环境变量；勾选「停用」可暂时屏蔽某家（连环境变量里的旧 key 一起盖掉）。
+        </p>
+        <div className="mt-3 flex flex-col gap-2">
+          {builtins.map(item => (
+            <ProviderCard key={item.id} item={item} builtin onChange={upsert} onRemove={remove} />
+          ))}
+        </div>
+      </section>
+
+      {/* ③ 自定义厂商：新增后自动同步进下拉框与圆桌候选 */}
+      <section className="mt-6 rounded border p-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-medium">自定义厂商 · {customs.length}/{MAX_PROVIDERS}</h2>
+          <button type="button" onClick={addProvider}
+            className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+            添加厂商
+          </button>
+        </div>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          填「接口地址 + 模型名 + API key」即可接入任何 OpenAI 兼容端点。
+          保存后返回聊天页，新厂商会自动出现在模型下拉框与「多模型协作」的候选里，
+          不需要改代码或重新构建。地址会由服务端真的去请求，请只填你自己信任的端点。
+        </p>
+        <div className="mt-3 flex flex-col gap-2">
+          {customs.length === 0 ? (
+            <div className="text-sm text-zinc-400">还没有自定义厂商，点右上角「添加厂商」开始。</div>
+          ) : (
+            customs.map(item => (
+              <ProviderCard key={item.id} item={item} builtin={false} onChange={upsert} onRemove={remove} />
+            ))
+          )}
+        </div>
+      </section>
+
+      {/* ④ 保存 / 导入导出 / 清空 */}
+      <section className="mt-6 rounded border p-4">
+        <h2 className="text-base font-medium">保存到本机</h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          编辑只改页面里的临时状态，点「保存」才会写回 localStorage；返回聊天页后重新读取即生效。
+          目前有 {tunedCount} 家单独设置了上下文预算（默认 {DEFAULT_CONTEXT_BUDGET} 字符），
+          聊天页的「预算预演」与服务端真实裁剪会用同一份值。
+        </p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <button type="button" onClick={save}
+            className="rounded border px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">保存设置</button>
+          <button type="button" onClick={() => fileRef.current?.click()}
+            className="rounded border px-3 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">导入设置</button>
+          <button type="button" onClick={exportFile}
+            className="rounded border px-3 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">导出设置</button>
+          <label className="flex items-center gap-1 text-xs text-zinc-500">
+            <input type="checkbox" checked={withKeys} onChange={e => setWithKeys(e.target.checked)} />
+            含明文密钥导出（有泄露风险）
+          </label>
+          <button type="button" onClick={clearAll}
+            className="rounded border px-3 py-2 text-sm text-zinc-500">清空编辑区</button>
+          <input ref={fileRef} type="file" accept=".json,application/json" className="hidden"
+            onChange={e => {
+              const f = e.target.files?.[0];
+              if (f) void importFile(f);
+              // 每次都清空 value，连选同一个文件也能再次触发 onChange
+              e.target.value = '';
+            }} />
+        </div>
+        {hint && <div className="mt-3 text-sm text-zinc-500">{hint}</div>}
+        <p className="mt-3 text-xs leading-relaxed text-zinc-400">
+          导出默认脱敏（只留厂商骨架、清空所有密钥），可以放心分享配置结构；
+          勾选「含明文密钥导出」后文件里就是完整密钥，务必自己保管。
+          导入只认本应用导出的格式，坏文件会被纯函数挡下并给中文提示。
+        </p>
+      </section>
+    </main>
+  );
+}
