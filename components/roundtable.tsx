@@ -37,6 +37,10 @@
 import type { UIMessage } from 'ai';
 import type { RoundtableTurn } from '@/lib/roundtable';
 import { Markdown } from '@/components/markdown';
+// ② 汇总发言末尾附有「结构化收敛清单」，那是给程序解析的机器协议，
+// 不该混在给人看的自然语言结论里。渲染汇总块前先剥掉它，
+// 再由 components/convergence.tsx 单独画成分歧矩阵。
+import { stripConvergenceBlock } from '@/lib/convergence';
 
 /**
  * asTurnPart(part)：类型守卫 + 数据清洗。
@@ -175,8 +179,9 @@ export function RoundtableView({ parts }: { parts: UIMessage['parts'] }) {
                     {turn.error ?? '这一家发言失败。'}
                   </p>
                 ) : turn.text ? (
-                  // 复用全站统一的 Markdown 渲染：标题、列表、代码块、复制按钮都一致
-                  <Markdown text={turn.text} />
+                  // 复用全站统一的 Markdown 渲染：标题、列表、代码块、复制按钮都一致。
+                  // 只有汇总块要剥掉末尾的机器协议清单（其它块调用该函数原样返回）。
+                  <Markdown text={turn.stage === 'summary' ? stripConvergenceBlock(turn.text) : turn.text} />
                 ) : (
                   // 还没吐出第一个字时给一句占位，别让卡片空白
                   <p className="text-xs text-zinc-400">正在等待模型响应…</p>

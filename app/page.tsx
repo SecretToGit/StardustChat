@@ -24,6 +24,10 @@
  * 导出时一起带走，并能「按此配置重放」同一问题（见 components/evidence.tsx）。
  * 圆桌接口自行组装提示词、不走这套裁剪 / RAG / 工具，因此不生成账本，
  * 界面会明确标「不适用」，而不是拼一份对不上的假记录。
+ * 圆桌讨论的汇总发言末尾还附一段「结构化收敛清单」，界面把它画成
+ * 「议题 × 模型」的分歧矩阵，并列出共识、待确认与收敛轨迹
+ * （详见 components/convergence.tsx 与 lib/convergence.ts）；机器协议原文
+ * 会从汇总正文剥掉，导出文档也不再带上它（第 3 小步改由结构化段落代替）。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -103,6 +107,13 @@ import type { LedgerEntry } from '@/lib/ledger';
 // 证据卡：显示账本、当场校验指纹、提供「按此配置重放」入口。
 // 和 ContextPreview 一样是纯展示组件，不碰 useChat 的状态。
 import { EvidenceView } from '@/components/evidence';
+// ② 分歧矩阵：把圆桌汇总发言里的「结构化收敛清单」解析成议题 × 模型的表格。
+// 汇总正文与导出用的剥离函数也来自同一份纯逻辑，界面 / 导出不会出现两套口径。
+import { ConvergenceView } from '@/components/convergence';
+// ② 收敛纯逻辑：界面卡、导出文档、单元测试共用同一份，矩阵口径只有一处。
+// stripConvergenceBlock 把机器协议从「给人读的正文」里剥掉，
+// convergenceFromTurns + convergenceMarkdown 再把同一份内容排版成人能读的表。
+import { stripConvergenceBlock, convergenceFromTurns, convergenceMarkdown } from '@/lib/convergence';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -423,7 +434,14 @@ function roundtableMarkdown(message: ChatUIMessage): string {
     const badge = t.phase ? ` · ${t.phase}` : t.stage === 'summary' ? ' · 汇总' : '';
     const failed = t.status === 'failed';
     lines.push(`**${t.modelLabel}${badge}**${failed ? '（发言失败）' : ''}`, '');
-    lines.push(failed ? (t.error ?? '发言失败') : (t.text.trim() || '（无文本内容）'), '');
+    // ② 汇总块末尾的「结构化收敛清单」是给程序解析的机器协议，不该出现在
+    // 给人读的导出正文里。stripConvergenceBlock 没找到标记时原样返回，
+    // 所以其它发言块调用它完全无害；剥掉的内容由 buildMarkdown() 末尾
+    // 用 convergenceMarkdown() 重新排版成人能读的矩阵表补上。
+    lines.push(
+      failed ? (t.error ?? '发言失败') : (stripConvergenceBlock(t.text).trim() || '（无文本内容）'),
+      '',
+    );
     if (t.usage) lines.push(`> 用量：${t.usage.totalTokens ?? '—'} tokens`, '');
   }
   return lines.join('\n').trim();
@@ -432,8 +450,10 @@ function roundtableMarkdown(message: ChatUIMessage): string {
 /**
  * buildMarkdown(title, messages)：把会话拼成一份能直接读的 Markdown 文档。
  * 每条消息用「## 你 / ## 助手」分段，正文用 textOf() 取原文；
- * 助手消息再附上用量、工具统计、引用资料，方便离线回看「依据是什么」。
- * 刻意不改动正文 —— 导出的是原始 Markdown 源码，不是渲染后的样子。
+ * 助手消息再附上用量、工具统计、引用资料、证据账本（③），
+ * 圆桌消息还会补一段「辩论收敛 / 分歧矩阵」（②），方便离线回看「依据是什么」。
+ * 刻意不改动正文 —— 导出的是原始 Markdown 源码，不是渲染后的样子；
+ * 给机器读的协议原文会先剥掉、再由纯函数排版成人能读的段落。
  */
 function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
   const usage = sessionUsage(messages);
@@ -463,6 +483,14 @@ function buildMarkdown(title: string, messages: ChatUIMessage[]): string {
       // ledgerMarkdown 自带 ### 小标题与校验状态，直接作为一段拼进文档即可。
       const ev = parseLedgerEvidence(m.metadata?.evidence);
       if (ev) lines.push(ledgerMarkdown(ev), '');
+      // ② 辩论收敛：汇总发言里的「结构化收敛清单」是给程序读的机器协议，
+      // 上面 roundtableMarkdown() 已经用 stripConvergenceBlock 把它从正文剥掉；
+      // 这里再用同一份纯逻辑把清单排版成「议题 × 模型」矩阵表 + 共识 /
+      // 待确认 / 收敛轨迹，追加到这条消息末尾，导出文件才不会丢掉这部分信息。
+      // convergenceFromTurns 对普通聊天、分工指派、老消息、汇总失败都返回 null，
+      // 所以只有真的解析出清单的消息才会多这一段，绝不拼一份假矩阵。
+      const report = convergenceFromTurns(extractTurns(m.parts));
+      if (report) lines.push(convergenceMarkdown(report), '');
     }
   }
   return lines.join('\n');
@@ -1330,7 +1358,12 @@ export default function Home() {
                       普通消息仍走原来的 Markdown 渲染。
                       判断用 extractTurns()，和导出、组件内部是同一份清洗规则。 */}
                   {extractTurns(message.parts).length > 0 ? (
-                    <RoundtableView parts={message.parts} />
+                    <>
+                      <RoundtableView parts={message.parts} />
+                      {/* ② 分歧矩阵：紧跟在圆桌视图下方。组件自己判断有没有
+                          结构化清单，老消息 / 分工指派会明确标「不适用」。 */}
+                      <ConvergenceView parts={message.parts} />
+                    </>
                   ) : (
                     /* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */
                     textOf(message) && <Markdown text={textOf(message)} />
