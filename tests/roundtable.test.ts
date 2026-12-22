@@ -47,7 +47,8 @@ const turn = (over: Partial<RoundtableTurn> = {}): RoundtableTurn => ({
 test('正常请求：2 家 + 1 轮 + preset 原样保留', () => {
   const r = parseRoundtable({ models: ['deepseek', 'tencent'], rounds: 1, preset: 'translate' }, usable);
   assert.equal(r.ok, true);
-  if (r.ok) assert.deepEqual(r.config, { models: ['deepseek', 'tencent'], rounds: 1, preset: 'translate' });
+  // mode 是新加的字段：不传时默认 discuss，老请求行为不变
+  if (r.ok) assert.deepEqual(r.config, { models: ['deepseek', 'tencent'], rounds: 1, preset: 'translate', mode: 'discuss' });
 });
 
 test('不传 rounds 默认 1 轮，不传 preset 默认空字符串', () => {

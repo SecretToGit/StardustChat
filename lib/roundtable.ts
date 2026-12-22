@@ -8,6 +8,13 @@
  * 把「选了谁、发几轮、每次发言该带什么上下文、每段发言长什么样」
  * 这些**规则**集中放在这里，接口文件只负责按顺序调模型、把结果推给浏览器。
  *
+ * 【L4-B：两种编排模式，共用同一套骨架】
+ *   discuss（圆桌讨论）：多家轮流发言 → 交叉回应 → 汇总共识/分歧
+ *   pipeline（分工指派）：起草 → 审校 → 定稿，三个阶段分给不同模型，
+ *                        后一阶段看得到前一阶段的产出，最后直接给成品
+ * 两者只是「计划」和「阶段指令」不同，SSE 片段、组件、接口全都复用，
+ * 这正是当初把规则抽成纯逻辑想要的效果。
+ *
  * 【为什么必须写成「纯逻辑」】
  * 纯函数 = 不读环境变量、不发网络请求、不碰 process、不 import 服务端模块。
  * 好处有三：
@@ -28,17 +35,34 @@
 
 // ── 类型：只是给编辑器看的「形状说明」，运行时不存在 ──────────
 
+/** 两种编排模式。discuss 是原有的圆桌讨论，pipeline 是 L4-B 的分工指派 */
+export type RoundtableMode = 'discuss' | 'pipeline';
+
+/**
+ * 分工指派的固定三阶段。顺序就是执行顺序，label 会显示在界面上。
+ * 固定三阶段而不是让用户自由拖阶段，是为了不把界面做成「编排器」——
+ * 本项目的重点是多模型协作，不是工作流编辑器。
+ */
+export const PIPELINE_PHASES = [
+  { key: 'draft', label: '起草' },
+  { key: 'review', label: '审校' },
+  { key: 'polish', label: '定稿' },
+] as const;
+
 /** 一次圆桌请求被校验通过后剩下的配置 */
 export type RoundtableConfig = {
-  models: string[];  // 参与讨论的厂商代号，顺序即发言顺序
-  rounds: number;    // 讨论几轮（1 或 2）
-  preset: string;    // 角色预设 id，空字符串表示用通用助手
+  models: string[];   // 参与的厂商代号，顺序即发言 / 分派顺序
+  rounds: number;     // 讨论几轮（1 或 2），pipeline 模式不用
+  preset: string;     // 角色预设 id，空字符串表示用通用助手
+  mode?: RoundtableMode; // 可选：不传就是 discuss，老请求零改动继续可用
 };
 
 /**
  * TurnPlan：一次「发言计划」。
  * 它描述「谁、第几轮、什么阶段」，不含正文 —— 正文是流式生成出来的。
  * index 是这次圆桌里的第几次发言（从 0 开始），用来生成稳定的 part id。
+ * phase 只有 pipeline 模式才有，是中文阶段名（起草 / 审校 / 定稿）；
+ * discuss 模式是 undefined，所以老消息、旧界面都能照常读。
  */
 export type TurnPlan = {
   id: string;
@@ -47,6 +71,7 @@ export type TurnPlan = {
   round: number;
   stage: 'discuss' | 'summary';
   index: number;
+  phase?: string;
 };
 
 /**
@@ -61,6 +86,7 @@ export type RoundtableTurn = {
   round: number;
   stage: 'discuss' | 'summary';
   index: number;
+  phase?: string;   // pipeline 的中文阶段名，discuss 模式没有
   text: string;
   status: 'streaming' | 'done' | 'failed';
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
@@ -87,7 +113,8 @@ export const MAX_PROMPT_CHARS = 8000;
  * 【为什么要有它】
  * 请求体来自浏览器，任何人都能改。不校验就会出现「选了 50 家模型」
  * 「rounds = 999」这种把额度打爆的请求。这里做三件事：
- *   去重 + 数量限制 + 白名单比对，轮数必须是 1~2 的整数。
+ *   去重 + 数量限制 + 白名单比对，轮数必须是 1~2 的整数，
+ *   mode 只能是 discuss / pipeline（不传默认 discuss）。
  *
  * 【参数 usable】
  * 调用方传「当前确实配好 key 的厂商清单」（来自 available() 过滤），
@@ -135,7 +162,16 @@ export function parseRoundtable(
   // 伪造的 id 会被换成通用助手指令，不会注入提示词。
   const preset = typeof body.preset === 'string' ? body.preset : '';
 
-  return { ok: true, config: { models, rounds, preset } };
+  // mode 可选：不传默认 discuss（老请求零改动）。
+  // 传了但值不对要**明确拒绝**，不能用 `|| 'discuss'` 悄悄吞掉 ——
+  // 和 rounds: null 那次教训一样，静默兜底会让校验形同虚设。
+  const rawMode = body.mode;
+  if (rawMode !== undefined && rawMode !== 'discuss' && rawMode !== 'pipeline') {
+    return { ok: false, error: '编排模式只能是 discuss 或 pipeline。' };
+  }
+  const mode: RoundtableMode = rawMode === 'pipeline' ? 'pipeline' : 'discuss';
+
+  return { ok: true, config: { models, rounds, preset, mode } };
 }
 
 /**
@@ -183,6 +219,38 @@ export function planTurns(config: RoundtableConfig, labels: Map<string, string>)
   });
 
   return plans;
+}
+
+/**
+ * planPipelineTurns(config, labels)：L4-B「分工指派」的计划。
+ *
+ * 【和 planTurns 的区别】
+ * 讨论是「同一件事大家各说一遍」，分工是「一件事拆成三道工序轮流做」。
+ * 计划形状完全一样（TurnPlan），所以接口、SSE 片段、界面组件一行都不用改，
+ * 只多了 phase 这个中文阶段名。
+ *
+ * 【怎么分派】
+ * 三阶段按 models 顺序循环：第 1 家起草、第 2 家审校、第 3 家定稿；
+ * 只选了 2 家时第 3 阶段回到第 1 家。
+ * parseRoundtable 已保证 2~3 家，所以至少两家各干不同的活。
+ *
+ * 【为什么 round = 阶段序号】
+ * 组件按 round 分组，正好「一个阶段一组」；
+ * stage 保持 discuss，避免误触发「共识 / 分歧 / 待确认」的汇总样式与指令。
+ */
+export function planPipelineTurns(config: RoundtableConfig, labels: Map<string, string>): TurnPlan[] {
+  return PIPELINE_PHASES.map((phase, i) => {
+    const modelId = config.models[i % config.models.length] ?? config.models[0] ?? '';
+    return {
+      id: `turn-${i}`,
+      modelId,
+      modelLabel: labels.get(modelId) ?? modelId,
+      round: i + 1,
+      stage: 'discuss' as const,
+      index: i,
+      phase: phase.label,
+    };
+  });
 }
 
 /**
@@ -245,11 +313,49 @@ const SUMMARY_INSTRUCTIONS = `
 `.trim();
 
 /**
+ * 分工指派三个阶段各自的「过程要求」。
+ * 和圆桌的阶段指令一样属于「怎么完成这件事」，能与 preset 的风格叠加。
+ * 后一阶段看得到前一阶段的产物：接口用 buildPrompt 把 completed 拼进输入，
+ * 所以这里的指令会明确要求「针对已有初稿 / 审校意见」而不是另起炉灶。
+ */
+const PIPELINE_INSTRUCTIONS: Record<string, string> = {
+  起草: `
+你是流水线的第 1 道工序「起草」。
+请针对问题写出一份结构完整、可直接交给别人审校的初稿：先给结论，再给依据与必要细节。
+不要评价别人的工作，也不要写「我将如何修改」这类过程说明。
+控制在 350 字以内。
+`.trim(),
+  审校: `
+你是流水线的第 2 道工序「审校」。
+输入里附有前一阶段的初稿。请只做检查：指出事实错误、逻辑漏洞、缺失依据与表述含糊之处，
+逐条给出可执行的修改建议；不要重写全文，也不要重复初稿的内容。
+若初稿没有问题，明确说明「未发现需修改之处」并补充仍待确认的地方。
+控制在 300 字以内。
+`.trim(),
+  定稿: `
+你是流水线的第 3 道工序「定稿」。
+输入里附有初稿与审校意见。请吸收合理建议，输出最终成品，
+要求可以直接拿去使用：不解释修改过程、不提「根据审校意见」、不列待办。
+审校意见里明显不当的部分可以保留原写法。
+控制在 400 字以内。
+`.trim(),
+};
+
+/**
  * instructionsFor(plan, presetInstructions)：拼这次发言的系统指令。
- * 顺序是「角色风格 → 圆桌阶段要求」，后者更重要所以放后面。
+ * 顺序是「角色风格 → 阶段要求」，后者更重要所以放后面。
  * filter(Boolean) 丢掉空段（没选角色时 presetInstructions 可能是空字符串）。
+ *
+ * 【L4-B 分支】plan.phase 存在说明是分工指派，改发对应工序的指令；
+ * 没有 phase 的旧计划（圆桌讨论）完全走原来的三段逻辑，零回归。
  */
 export function instructionsFor(plan: TurnPlan, presetInstructions: string): string {
+  if (plan.phase) {
+    const identity = `【你的身份】${plan.modelLabel}（分工指派的「${plan.phase}」阶段负责人）`;
+    return [presetInstructions, identity, PIPELINE_INSTRUCTIONS[plan.phase] ?? '']
+      .filter(Boolean).join('\n\n');
+  }
+
   const stage = plan.stage === 'summary'
     ? SUMMARY_INSTRUCTIONS
     : plan.round === 1

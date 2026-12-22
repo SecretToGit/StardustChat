@@ -11,8 +11,13 @@
  *   第 1 轮 · 独立发言 → 各家卡片
  *   第 2 轮 · 交叉回应 → 各家卡片（可能没有）
  *   汇总             → 一张特别标注的卡片
- * 每张卡片显示「谁说的、第几轮、是否还在生成、这一块花了多少 token」，
+ * 每张卡片显示「谁说的、第几轮 / 哪道工序、是否还在生成、这一块花了多少 token」，
  * 正文交给 components/markdown.tsx 渲染，标题/列表/代码块都带样式。
+ *
+ * 【两种模式共用一个组件】
+ * 圆桌讨论的块没有 phase，按「轮次」分组；分工指派的块带 phase
+ * （起草 / 审校 / 定稿），按「工序」分组并显示琥珀色阶段徽章。
+ * 判断只有 `turn.phase` 一处，不需要为 L4-B 再造一个视图组件。
  *
  * 【为什么单独一个组件】
  * 分组、状态标签、失败态都是展示逻辑，塞进 page.tsx 会让已经很长的
@@ -55,6 +60,8 @@ function asTurnPart(part: UIMessage['parts'][number]): RoundtableTurn | null {
     round: t.round,
     stage: t.stage,
     index: t.index,
+    // phase 只有分工指派才有；老消息没有就是 undefined，组件照常显示轮次标题
+    phase: t.phase,
     text: typeof t.text === 'string' ? t.text : '',
     status: t.status ?? 'streaming',
     usage: t.usage,
@@ -62,8 +69,13 @@ function asTurnPart(part: UIMessage['parts'][number]): RoundtableTurn | null {
   };
 }
 
-/** 一轮的标题：汇总单列，第 1 轮和第 2 轮的说法要能区分「独立」和「互相回应」 */
-function roundLabel(round: number, stage: RoundtableTurn['stage'], rounds: number) {
+/**
+ * 一组的标题。
+ * 分工指派（有 phase）时按「工序」说，讨论时按「轮次」说：
+ * 两种模式共用同一个组件，靠 phase 是否存在来切换文案。
+ */
+function roundLabel(round: number, stage: RoundtableTurn['stage'], rounds: number, phase?: string) {
+  if (phase) return `${phase} · 第 ${round} 道工序`;
   if (stage === 'summary') return '汇总 · 共识 / 分歧 / 待确认';
   if (round === 1) return '第 1 轮 · 独立发言';
   if (round <= rounds) return `第 ${round} 轮 · 交叉回应`;
@@ -121,7 +133,7 @@ export function RoundtableView({ parts }: { parts: UIMessage['parts'] }) {
           {/* 轮次分隔标题：一条细线 + 小字，不抢正文的视觉重心 */}
           <div className="flex items-center gap-2 text-xs text-zinc-500">
             <span className="shrink-0 font-medium">
-              {roundLabel(round, list[0]?.stage ?? 'discuss', discussRounds)}
+              {roundLabel(round, list[0]?.stage ?? 'discuss', discussRounds, list[0]?.phase)}
             </span>
             <span className="h-px flex-1 bg-zinc-200 dark:bg-zinc-700" />
           </div>
@@ -141,6 +153,10 @@ export function RoundtableView({ parts }: { parts: UIMessage['parts'] }) {
                 <header className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                   {/* 发言者：这是「谁说的」，身份信息来自 data 片段而不是正文 */}
                   <span className="font-medium">{turn.modelLabel}</span>
+                  {/* 分工指派的阶段徽章：和「汇总」徽章同级，标明这家干的是哪道工序 */}
+                  {turn.phase && (
+                    <span className="rounded bg-amber-100 px-1 dark:bg-amber-900">{turn.phase}</span>
+                  )}
                   {turn.stage === 'summary' && (
                     <span className="rounded bg-blue-100 px-1 dark:bg-blue-900">汇总</span>
                   )}

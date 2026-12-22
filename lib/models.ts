@@ -39,6 +39,9 @@ import { createDeepSeek } from '@ai-sdk/deepseek';
 // OpenAI 兼容接口（硅基流动 / 腾讯云 TokenHub / 通义千问 / GLM / Kimi / 本地 Ollama 等），
 // 改一个 baseURL 就能接，不必为每家单独装一个包。
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+// 算出「这次真正用哪个模型名」的纯函数：优先读环境变量，没配就用表里的保底名。
+// 单独放一个文件是为了能单测、也不把 @ai-sdk/* 拉进测试环境。
+import { resolveModelName } from '@/lib/model-env';
 
 /**
  * ModelId：所有支持的厂商代号，写成 TypeScript 的「联合类型」。
@@ -52,11 +55,14 @@ export type ModelId = 'openai' | 'anthropic' | 'google' | 'deepseek' | 'compat' 
  * - id     ：内部代号，前端下拉框传的就是它
  * - label  ：显示给用户看的名字
  * - envKey ：这家厂商的密钥放在哪个环境变量里（只存「变量名」，不存值）
- * - model  ：默认使用的模型名（厂商会更新模型名，改这一列即可）
+ * - model  ：保底模型名。没配 modelEnv 时就用它；配了则只当兜底值。
  * - baseURLEnv：可选。只有「OpenAI 兼容端点」才需要，登记服务器地址的变量名；
  *               官方厂商（OpenAI / Anthropic / Google / DeepSeek）的 SDK 自带地址，不用填。
  *               有了它，多家兼容端点可以共用同一段 resolveModel 逻辑，
  *               每家读自己的地址、互不影响 —— 这是 L4 多厂商的基础。
+ * - modelEnv：可选。登记「模型名放在哪个环境变量里」，例如 'TOKENHUB_MODEL'。
+ *             填了它，换厂商 / 换模型只改 .env.local，不必改代码再提交。
+ *             官方厂商的模型名由 SDK 决定，一般不填。
  */
 type ModelEntry = {
   id: ModelId;
@@ -64,6 +70,7 @@ type ModelEntry = {
   envKey: string;
   model: string;
   baseURLEnv?: string;   // 字段名后的 ? 表示「这一列可以省略」
+  modelEnv?: string;
 };
 
 /**
@@ -73,9 +80,11 @@ type ModelEntry = {
  *   ① 在 .env.local 里加一行对应的密钥
  *   ② 在这个数组里加一项（兼容端点还要填 baseURLEnv 指向自己的地址变量）
  *   ③ 在下面 resolveModel 的 switch 里加一个 case
- * 其余代码（聊天页、两个接口）一行都不用动 —— 这就是「注册表模式」的好处。
+ * 其余代码（聊天页、各个接口）一行都不用动 —— 这就是「注册表模式」的好处。
  *
- * 额外红利：某家厂商超时或限流时，用户可以在下拉框换一家继续用，等于天然降级。
+ * 只是「换个模型」不用走上面三步：填 modelEnv 指向的那个环境变量即可。
+ * 自动降级：某家厂商创建模型对象失败时，lib/fallback.ts 会按本表顺序
+ * 自动试下一家，不再需要用户手动去下拉框换（详见 /api/chat 的接线）。
  */
 // 加一家厂商 = 加一条环境变量 + 加一个数组项 + 加一个 case
 export const MODELS: ModelEntry[] = [
@@ -83,16 +92,15 @@ export const MODELS: ModelEntry[] = [
   { id: 'anthropic', label: 'Anthropic', envKey: 'ANTHROPIC_API_KEY',             model: 'claude-sonnet-4-5' },
   { id: 'google',    label: 'Google',    envKey: 'GOOGLE_GENERATIVE_AI_API_KEY',  model: 'gemini-2.5-flash' },
   { id: 'deepseek',  label: 'DeepSeek',  envKey: 'DEEPSEEK_API_KEY',              model: 'deepseek-chat' },
-  // 兼容端点的 model 名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
+  // 兼容端点的模型名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
   // 现在配的是硅基流动，用「厂商/模型」格式；若换回百炼要改成 qwen-plus。
-  // 兼容端点的 model 名必须和 COMPAT_BASE_URL 那家厂商的模型清单一致：
-  // 现在配的是硅基流动，用「厂商/模型」格式；若换回百炼要改成 qwen-plus。
-  { id: 'compat',    label: '兼容端点',   envKey: 'COMPAT_API_KEY',                model: 'Qwen/Qwen3.8-27B' },
+  // 下面这一列是「保底名」，真正在用的是 .env.local 里的 COMPAT_MODEL。
+  { id: 'compat',    label: '兼容端点',   envKey: 'COMPAT_API_KEY',                model: 'Qwen/Qwen3.8-27B', modelEnv: 'COMPAT_MODEL' },
   // 第二家兼容端点：腾讯云 TokenHub（按量调用站点）。
   // 它一家就聚合了混元 / DeepSeek / GLM / Kimi / MiniMax 等模型，
-  // model 名要填控制台「模型广场」里的准确调用名，这里先用 hy4-flash。
+  // 换 TOKENHUB_MODEL 就能换「不同 AI」，不必再申请一把新 key。
   // baseURLEnv 指向自己的地址变量，和硅基流动的 COMPAT_BASE_URL 互不干扰。
-  { id: 'tencent',   label: '腾讯云',     envKey: 'TOKENHUB_API_KEY',              model: 'hy4-flash', baseURLEnv: 'TOKENHUB_BASE_URL' },
+  { id: 'tencent',   label: '腾讯云',     envKey: 'TOKENHUB_API_KEY',              model: 'hy4-flash', baseURLEnv: 'TOKENHUB_BASE_URL', modelEnv: 'TOKENHUB_MODEL' },
 ];
 
 /**
@@ -122,7 +130,8 @@ export function available() {
  * 返回  ：AI SDK 的 LanguageModel 对象（内部带着密钥，但不会往外传）。
  * 抛错  ：厂商代号不存在 / 该厂商没配 key / 兼容端点没配 baseURL。
  *
- * 三步走：① 查表 ② 校验环境变量确实存在 ③ 按厂商创建对应的模型对象。
+ * 四步走：① 查表 ② 校验环境变量确实存在 ③ 算出模型名（可由环境变量覆盖）
+ *         ④ 按厂商创建对应的模型对象。
  * 密钥只在这一段被读取，之后就留在本文件的作用域内，不会出现在响应里。
  */
 export function resolveModel(id: string) {
@@ -134,19 +143,24 @@ export function resolveModel(id: string) {
   const apiKey = process.env[entry.envKey];
   if (!apiKey) throw new Error(`${entry.label} 未配置 API key`);
 
-  // ③ 按厂商创建模型对象。各家的 provider 用法略有差异，所以分开写。
+  // ③ 算出这次真正使用的模型名：
+  // 填了 modelEnv 就优先读那个环境变量，没填 / 值为空就用表里的保底名。
+  // 传 process.env 是「读取」而非「保存」，密钥仍然只留在本函数作用域内。
+  const modelName = resolveModelName(entry.modelEnv, entry.model, process.env);
+
+  // ④ 按厂商创建模型对象。各家的 provider 用法略有差异，所以分开写。
   switch (entry.id) {
     case 'openai':
       // 显式走 Chat Completions，避开新版默认 Responses API
       // （.chat() 就是「用聊天补全接口」的意思，不写的话新版会走另一套协议）
-      return createOpenAI({ apiKey }).chat(entry.model);
+      return createOpenAI({ apiKey }).chat(modelName);
     case 'anthropic':
       // Anthropic / Google 的 provider 直接当函数调用即可：provider(模型名)
-      return createAnthropic({ apiKey })(entry.model);
+      return createAnthropic({ apiKey })(modelName);
     case 'google':
-      return createGoogleGenerativeAI({ apiKey })(entry.model);
+      return createGoogleGenerativeAI({ apiKey })(modelName);
     case 'deepseek':
-      return createDeepSeek({ apiKey }).chat(entry.model);
+      return createDeepSeek({ apiKey }).chat(modelName);
     // compat（硅基流动）和 tencent（腾讯云 TokenHub）都是 OpenAI 兼容端点，
     // 共用同一段逻辑：按各自的 baseURLEnv 读地址，再交给同一个适配器。
     // 不写两份重复代码，是「注册表模式」的意义，也是 L4 能加第三家的关键。
@@ -161,7 +175,7 @@ export function resolveModel(id: string) {
       // 注意：openai-compatible 的 provider 没有 .chat()，必须直接调用
       // 写成 .chat(模型名) 会运行时报 "pc.chat is not a function"。
       // name 用 id，报错信息里就能看出是哪一家兼容端点出的问题。
-      return createOpenAICompatible({ name: entry.id, baseURL, apiKey })(entry.model);
+      return createOpenAICompatible({ name: entry.id, baseURL, apiKey })(modelName);
     }
     default:
       // 理论上走不到这里（ModelId 联合类型已经限制住了），留着是防御性写法。

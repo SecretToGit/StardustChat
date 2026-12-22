@@ -1,36 +1,164 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# StardustChat
 
-## Getting Started
+一个可部署的**多厂商流式 AI 对话应用**，用来完整走一遍「AI 应用工程师」的实践链路：
+从最简流式对话，到工具调用、本地知识库检索、产品化界面，再到多模型协作。
 
-First, run the development server:
+同一个仓库逐版本迭代（v0 → v1 → v2 → v3 → L4），代码里每个模块、每个关键方法都带
+面向零基础初学者的中文注释，注释与逻辑同步维护。
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+---
+
+## 功能一览
+
+| 阶段 | 能力 |
+|---|---|
+| v0 | 流式输出 / 主动停止 / 多会话与刷新不丢（localStorage）/ 上下文裁剪 / token 用量 / 首字延迟 / 中文失败提示与重试 |
+| v0.5 | Markdown 渲染（标题、列表、代码块复制）/ 角色预设 / 重新生成 |
+| v1 | Tavily 联网搜索、网页分段读取（6000 字符 + nextStart）、短期缓存、工具过程卡片、工具调用预算（普通 6 / 研究 12）、研究模式 |
+| v2 | 本地 Markdown 知识库切块、中文 bigram + 英文词检索、注入系统指令、回答下方「引用资料」 |
+| v3 | 首屏示例引导、响应式与 a11y、输入长度与错误健壮性、会话导出 .md / .json、消息级与会话级累计用量 |
+| 工程化 | `node:test` 自动化测试、按 IP 进程内限流、自动厂商降级、结构化日志与运行指标 |
+| L4-A | 多模型**圆桌讨论**：2~3 家、1~2 轮，逐轮交叉回应，最后汇总「共识 / 分歧 / 待确认」 |
+| L4-B | 多模型**分工指派**：起草 → 审校 → 定稿，三阶段分给不同模型，后一阶段看得到前一阶段产出 |
+
+### 几个设计上比较特别的点
+
+- **一个流装下多家发言**：用 AI SDK 原生 `data-roundtable` 数据片段，同 id 重复写入会
+  更新同一个 part，于是单条助手消息里几块内容各自实时变长，不需要第二个 `useChat`。
+- **请求改道不靠状态**：`DefaultChatTransport.prepareSendMessagesRequest` 看到请求体里的
+  `roundtable` 配置就改道 `/api/roundtable`，普通聊天路径一字不改。
+- **身份放 metadata**：谁说的、第几轮、哪道工序、实际用了哪家、有没有降级，都放在
+  `ChatMetadata` 里，不塞进正文；可选字段让旧会话继续兼容。
+- **两种编排只换一份计划**：讨论与分工共用同一个 SSE 接口、同一个视图组件、
+  同一套上下文构造，差异只在 `lib/roundtable.ts` 的 `planTurns` / `planPipelineTurns`。
+
+---
+
+## 技术栈
+
+Next.js 16（App Router / Turbopack / Cache Components）、React 19、TypeScript、
+Tailwind CSS 4、Vercel AI SDK 7（`streamText` / `useChat` / `tool`）、zod 4、
+Tavily、react-markdown、`node:test`。
+
+---
+
+## 目录结构
+
+```
+app/
+  api/chat/route.ts          普通聊天接口（工具、RAG、限流、降级、metadata）
+  api/roundtable/route.ts    多模型协作接口（无状态 SSE 编排）
+  api/models/route.ts        可用厂商清单（只返回 id/label/configured）
+  api/metrics/route.ts       运行指标（只读，进程内累计）
+  page.tsx                   聊天页面（全部界面与交互）
+components/                  Markdown、工具卡片、圆桌视图
+lib/
+  models.ts                  多厂商注册表（唯一读取 API key 的地方）
+  model-env.ts               模型名环境变量解析（纯函数）
+  fallback.ts                自动降级决策（纯函数）
+  rate-limit.ts              滑动窗口限流（纯函数）
+  observability.ts           结构化日志 + 进程内指标
+  roundtable.ts              多模型协作的轮次 / 工序计划（纯函数）
+  retrieve.ts / knowledge.ts 本地知识库检索与切块
+  presets.ts / tools/        角色预设、联网工具
+content/knowledge.md         v2 RAG 的本地知识库
+tests/                       node:test 用例
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+---
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+## 快速开始
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```bash
+npm install
+cp .env.example .env.local     # 然后填入自己的密钥
+npm run dev
+```
 
-## Learn More
+打开 <http://localhost:3000>。改完 `.env.local` 后 `next dev` 会自动重载环境变量；
+若没生效，重启一次即可。
 
-To learn more about Next.js, take a look at the following resources:
+### 常用命令
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+npm test            # 53 个用例，覆盖检索 / 预设 / 限流 / 模型名 / 降级 / 指标 / 两种编排
+npx tsc --noEmit    # 类型检查
+npm run lint        # ESLint
+git diff --check    # 提交前查尾随空白
+npm run build       # 生产构建
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+---
 
-## Deploy on Vercel
+## 环境变量
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+模板见 `.env.example`，实际值写在 `.env.local`（已被 `.gitignore` 的 `.env*` 忽略）。
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+**三条红线**：变量名绝不加 `NEXT_PUBLIC_` 前缀；密钥只由 `lib/models.ts` 在服务端读取；
+`/api/models` 只返回 `id / label / configured`，不回显密钥或环境变量名。
+
+| 变量 | 用途 |
+|---|---|
+| `DEEPSEEK_API_KEY` | DeepSeek 官方 |
+| `COMPAT_API_KEY` + `COMPAT_BASE_URL` | 第一家 OpenAI 兼容端点（当前为硅基流动） |
+| `TOKENHUB_API_KEY` + `TOKENHUB_BASE_URL` | 第二家兼容端点（腾讯云 TokenHub） |
+| `COMPAT_MODEL` / `TOKENHUB_MODEL` | 可选。覆盖注册表里的保底模型名，**换厂商/换模型只改 `.env.local`** |
+| `TAVILY_API_KEY` | 联网搜索与网页读取 |
+| `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GOOGLE_GENERATIVE_AI_API_KEY` | 其余官方厂商，配了才出现在下拉框 |
+
+`MODELS` 注册表支持可选 `baseURLEnv` / `modelEnv`：多家兼容端点共用同一段创建逻辑，
+每家读自己的地址与模型名；官方厂商的 SDK 自带地址，不需要填。
+
+**模型名必须和目标厂商清单里的调用名一致**（例如硅基流动用 `厂商/模型` 格式，
+TokenHub 用控制台「模型广场」里的名字），不一致会返回 400。
+
+---
+
+## 架构与成本防线
+
+- **接口无状态**：所有统计都是 `POST` 函数内的局部变量；历史由浏览器随请求发来。
+  `/api/chat` 可被任意次复用，圆桌与分工都建立在这个前提上。
+- **注册表模式**：加一家厂商 = 加一条环境变量 + `MODELS` 加一项 + `resolveModel` 加一个 case。
+  选中厂商创建模型对象失败时（key 没配 / 地址缺失 / 代号不认识），
+  `lib/fallback.ts` 按注册表顺序**自动降级**，最多试 3 家，并在 metadata 与
+  `X-Fallback-From` 里标明。注意这是「流开始前」的降级，运行中 429 不在此列。
+- **限流**：同一 IP 60 秒 10 次（圆桌用独立 key 分开计数），超限返回 429 + `Retry-After`；
+  进程内、重启清零。
+- **单次请求成本**：普通 / 研究超时 25 / 55 秒，工具执行预算 6 / 12 次，
+  `stepCountIs` 5 / 8 步；圆桌整体 90 秒、单次发言 1000 输出 token、默认不注册工具。
+- **上下文**：`truncate()` 从最新消息往回保留（默认 12000 字符），
+  圆桌 `buildPrompt` 另有单条 1200 / 整段 8000 字符两道截断。
+- **可观测性**：`logEvent()` 打 `[stardust]` 前缀的结构化 JSON 日志，
+  `GET /api/metrics` 返回进程内累计指标与最近 20 条明细。
+  日志与接口只含数字、英文代号与中文简述，**不含请求正文、不含密钥**。
+
+---
+
+## 部署到 Vercel
+
+1. 把仓库推到 GitHub，在 Vercel 导入项目。
+2. 在项目 **Settings → Environment Variables** 里按上表填同样的变量名，代码无需改动。
+   `.env.local` 不会、也不应该被提交。
+3. `npm run build` 本地先过一遍。构建产物里 `/` 是静态页，四个 API 均为 Dynamic；
+   `content/knowledge.md` 已被 Turbopack 自动收进 `.nft.json`，
+   **不需要**额外配置 `outputFileTracingIncludes`。
+4. 接口用 `await connection()` 声明「必须在请求时执行」，以兼容 Cache Components；
+   不要改回 `export const dynamic = 'force-dynamic'`，那会编译报错。
+
+### serverless 上的已知边界
+
+- 限流、Tavily 短期缓存、运行指标都是**进程内内存**：多实例各算各的，重启 / 重新部署清零。
+  正式产品需要换成共享 KV / Redis。
+- `/api/metrics` 与 `/api/models` 一样只读且未加鉴权；对外提供服务前应加一层认证。
+- 会话历史只存浏览器 localStorage，换设备 / 清缓存会丢；没有账号体系与云端持久化。
+- 自动降级只在流开始前生效；模型已开始输出后的 429 / 超时需要重试整条流，尚未实现。
+- 目前只真机验证过 DeepSeek、硅基流动、TokenHub 三家端点。
+
+---
+
+## 后续可做
+
+L4 之后的候选方向：上下文预算预演（发送前显示会保留/丢弃哪些历史、可钉住）、
+可复现会话与证据账本、辩论收敛 / 分歧矩阵、影子对照（另一家便宜模型只在结论不一致时提示）、
+工具调用复盘与预算重放、模型能力指纹、知识沉淀回流、注入/投毒演练台。
+需要外部基础设施的部分（云端持久化、鉴权、共享限流）应与账号体系一起设计。

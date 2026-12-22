@@ -7,10 +7,11 @@
  * 浏览器把「整段对话 + 选了哪家厂商 + 角色预设 + 运行模式」POST 到这里，本文件负责：
  *   ① 校验请求与限流（同一 IP 60 秒内最多 10 次），再裁剪过长历史
  *   ② 加载角色指令 / 研究模式指令，并检索本地知识库、把命中的资料拼进系统指令
- *   ③ 调用模型，拿到流式结果
+ *   ③ 调用模型（选中厂商不可用时按注册表顺序自动降级），拿到流式结果
  *   ④ 把结果转成 SSE 流，边生成边发给浏览器
  *   ⑤ 生成结束时把 token 用量、工具统计和引用资料清单一起回传前端
  *   ⑥ 把各种失败翻译成用户看得懂的中文（第 11 步新增）
+ *   ⑦ 在关键节点打结构化日志、累计进程内指标（可观测性）
  * 限流特意排在所有步骤之前：被挡下的请求连请求体都不该解析，
  * 更不该走到模型调用，这样才真正省下成本。
 
@@ -34,7 +35,13 @@ import {
 // zod：给工具参数写「形状校验」，模型必须按这个形状生成参数
 import { z } from 'zod';
 
-import { resolveModel } from '@/lib/models';
+// available() 只返回 id/label/configured，用来排降级顺序；
+// resolveModel() 才真正读取 key 并创建模型对象。
+import { available, resolveModel } from '@/lib/models';
+// 自动降级：纯逻辑，规则已由 tests/fallback.test.ts 验过。
+import { pickModel } from '@/lib/fallback';
+// 可观测性：结构化日志 + 进程内指标。只记数字与英文代号，绝不含 key。
+import { logEvent, recordRequest, bumpCounter } from '@/lib/observability';
 // 从预设清单里取出「这个角色对应的系统指令」。
 // 这里 import 的是同一份纯数据，没有任何服务端专有逻辑，
 // 所以客户端 import 它也不会泄露 key（key 只由 lib/models.ts 在服务端读）。
@@ -173,6 +180,18 @@ function explain(error: unknown, timedOut: boolean, timeoutMs = TIMEOUT_MS) {
 }
 
 export async function POST(req: Request) {
+  // 记下请求进来的时刻，用于最后统计耗时（可观测性）。
+  // 放在最前面，才能把限流、解析、模型创建的时间一并算进去。
+  const startedAt = Date.now();
+
+  /** 被限流 / 校验挡下时统一记一笔，避免几个 400 分支各写一遍 */
+  const recordBlocked = (reason: string) => {
+    recordRequest({
+      at: Date.now(), route: 'chat', outcome: 'blocked',
+      durationMs: Date.now() - startedAt, note: reason,
+    });
+  };
+
   // ⓪ 限流检查：必须放在整个 POST 的最前面。
   // 【怎么认出「同一个人」】没做登录，只能用 IP 粗略区分。
   // Vercel / 反向代理把原始 IP 放在 x-forwarded-for 里，格式常是
@@ -188,6 +207,9 @@ export async function POST(req: Request) {
     // 429 = Too Many Requests，是「请求太频繁」的标准 HTTP 状态码。
     // 中文文案会被前端 errorText() 原样透传（服务端已翻译，前端不重复翻译）。
     // Retry-After 用秒告诉客户端至少等多久，和响应体里的数字保持一致。
+    // 被挡下也要记一笔：指标里的 blocked 就是「没走到模型的请求」数量。
+    recordBlocked('限流挡下');
+    logEvent({ event: 'chat_blocked', reason: 'rate_limit' });
     return new Response(`请求太频繁，请约 ${limit.retryAfter} 秒后再试。`, {
       status: 429,
       headers: { 'Retry-After': String(limit.retryAfter) },
@@ -205,6 +227,7 @@ export async function POST(req: Request) {
   try {
     payload = await req.json();
   } catch {
+    recordBlocked('请求体不是合法 JSON');
     return new Response('请求体不是合法的 JSON。', { status: 400 });
   }
   const messages = payload.messages ?? [];
@@ -270,6 +293,7 @@ export async function POST(req: Request) {
   //    继续发给模型只会拿到一个看不懂的 400，直接在这里挡住。
   const context = truncate(messages);
   if (context.length === 0) {
+    recordBlocked('没有可发送的用户消息');
     return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
   }
   const dropped = messages.length - context.length;
@@ -291,7 +315,9 @@ export async function POST(req: Request) {
       ].join('\n\n')
     : '';
 
-  const headers = {
+  // 写成 Record<string, string> 而不是靠字面量推断，是为了后面发生降级时
+  // 能补一个 X-Fallback-From 头；createUIMessageStreamResponse 接受这个类型。
+  const headers: Record<string, string> = {
     'X-Context-Kept': String(context.length),
     'X-Context-Dropped': String(dropped),
     // 方便在 DevTools / 命令行里直接看到这次命中了几块资料
@@ -300,13 +326,42 @@ export async function POST(req: Request) {
     'X-RateLimit-Remaining': String(limit.remaining),
   };
 
-  // ③ 造模型对象。这一步在「开始流之前」，抛错不会进流，
+  // ③ 造模型对象 + 自动降级。这一步在「开始流之前」，抛错不会进流，
   //    必须自己兜住 —— 切到没配 key 的厂商走的就是这里。
-  let modelInstance: ReturnType<typeof resolveModel>;
-  try {
-    modelInstance = resolveModel(model);
-  } catch (error) {
-    return new Response(explainError(error), { status: 400, headers });
+  //
+  // 【降级怎么工作】
+  // available() 只给「配了 key」的厂商，pickModel 先试用户选的那家，
+  // 失败就按注册表顺序试下一家（最多 3 家，见 lib/fallback.ts）。
+  // 它本身是纯逻辑，真正创建模型对象由下面的回调完成；
+  // 回调把 resolveModel 抛的错翻成中文，失败时能直接回给用户。
+  const usable = available().filter(m => m.configured);
+  const picked = pickModel(model, usable, id => {
+    try {
+      return { ok: true, value: resolveModel(id) };
+    } catch (error) {
+      return { ok: false, error: explainError(error) };
+    }
+  });
+
+  if (!picked.ok) {
+    // 全挂：记 error 而不是 blocked（确实尝试过创建模型对象）。
+    recordRequest({
+      at: Date.now(), route: 'chat', outcome: 'error',
+      durationMs: Date.now() - startedAt, note: '降级链全部失败',
+    });
+    logEvent({ event: 'chat_failed', stage: 'resolve', attempts: picked.attempts });
+    return new Response(picked.error, { status: 400, headers });
+  }
+
+  const modelInstance = picked.value;
+  // 之后所有「用的是哪家」都以实际成功的这家为准：
+  // metadata 写它、指标记它，否则降级后界面会显示错厂商。
+  const actualModel = picked.id;
+  const fallbackFrom = picked.fallbackFrom;
+  if (fallbackFrom) {
+    bumpCounter('fallbacks');
+    headers['X-Fallback-From'] = fallbackFrom;
+    logEvent({ event: 'fallback', from: fallbackFrom, to: actualModel, attempts: picked.attempts });
   }
 
   // ④ 超时信号。AbortSignal.any = 两个信号任意一个触发就中止：
@@ -460,51 +515,93 @@ export async function POST(req: Request) {
       stream: result.stream,
       // messageMetadata：生成结束（finish 事件）时，把「这条消息的附加信息」
       // 拼进流里发给前端，前端会把它存到 message.metadata 上。
-      // 现在一共带回五类字段：
-      //   usage     token 用量（输入 / 输出 / 合计）
-      //   model     这个请求用的是哪家厂商（存英文代号，如 deepseek）
-      //   preset    用的是哪个角色（如 translate）
-      //   toolStats 本次请求累计调了几次工具、读了多少正文、预算是否触顶
-      //   citations 本次检索命中的知识块清单，供界面展示「引用资料」
+      // 现在一共带回六类字段：
+      //   usage        token 用量（输入 / 输出 / 合计）
+      //   model        实际用的是哪家厂商（降级后是换过去的那家）
+      //   fallbackFrom 若发生自动降级，记下原本选的是谁
+      //   preset       用的是哪个角色（如 translate）
+      //   toolStats    本次请求累计调了几次工具、读了多少正文、预算是否触顶
+      //   citations    本次检索命中的知识块清单，供界面展示「引用资料」
       //
       // 为什么 model / preset 现在就要存：以后做「多模型并排」和「圆桌讨论」时，
       // 需要靠这两个字段区分「这句话是谁、用什么身份说的」。
       // 为什么 toolStats / citations 能在这里读到最终值：finish 事件发生在整条流结束时，
       // 此时所有 execute 都早已执行完，闭包里的 stats 与 hits 都已是最终结果。
       // {...stats} 是展开成一份快照，避免之后对象再被改动影响已发出的数据。
-      messageMetadata: ({ part }) =>
-        part.type === 'finish'
-          ? {
-              usage: {
-                inputTokens: part.totalUsage.inputTokens,
-                outputTokens: part.totalUsage.outputTokens,
-                totalTokens: part.totalUsage.totalTokens,
-              },
-              model,
-              preset,
-              toolStats: {
-                ...stats,
-                budget: toolCallBudget,
-                research,
-              },
-              // v2 RAG ④：把本次检索命中的资料清单一起回传，供界面展示「引用资料」。
-              // 只带 4 个轻字段，不带正文 text —— 正文已经进过 instructions，
-              // 再传一遍纯属浪费 SSE 流量，而且界面也用不上。
-              // 数组顺序必须和 ragBlock 里注入的 [1] [2] 编号一致：
-              // 两边用的是同一个 hits，前端按下标 +1 显示就能对上号。
-              // 没命中时 hits 是空数组，这里就是 []，前端据此整块不显示。
-              // ⚠️ 必须和 usage / model / preset / toolStats 同级（最外层对象里），
-              //    塞进 toolStats 内部会变成 toolStats.citations，前端读不到。
-              citations: hits.map(h => ({
-                id: h.chunk.id,
-                title: h.chunk.title,
-                score: h.score,
-                matched: h.matched,
-              })),
-            }
-          : undefined,
+      messageMetadata: ({ part }) => {
+        // 只有 finish 事件才带 metadata，其余片段返回 undefined。
+        if (part.type !== 'finish') return undefined;
 
-      onError: explainError,
+        // 这份原样回给前端：字段可能是 undefined（厂商没返回用量时前端显示「—」），
+        // 故意不补 0，保持既有展示行为不变。
+        const usage = {
+          inputTokens: part.totalUsage.inputTokens,
+          outputTokens: part.totalUsage.outputTokens,
+          totalTokens: part.totalUsage.totalTokens,
+        };
+        // 指标里要求确定的数字，所以单独做一份 ?? 0 的版本，绝不改上面的 usage。
+        const metricsUsage = {
+          inputTokens: usage.inputTokens ?? 0,
+          outputTokens: usage.outputTokens ?? 0,
+          totalTokens: usage.totalTokens ?? 0,
+        };
+
+        // finish 发生在整条流结束时：此刻用量、工具统计都已定稿，
+        // 正好把这一笔请求记进指标与结构化日志（可观测性）。
+        // 只记数字和英文代号，绝不记请求正文、更不记 key。
+        recordRequest({
+          at: Date.now(), route: 'chat', model: actualModel, outcome: 'ok',
+          durationMs: Date.now() - startedAt, usage: metricsUsage,
+          note: fallbackFrom ? `降级自 ${fallbackFrom}` : undefined,
+        });
+        logEvent({
+          event: 'chat_finish', model: actualModel, preset, research,
+          tokens: metricsUsage.totalTokens, toolCalls: stats.toolCalls,
+          durationMs: Date.now() - startedAt,
+          ...(fallbackFrom ? { fallbackFrom } : {}),
+        });
+
+        return {
+          usage,
+          // 写「实际用的」厂商：发生自动降级时不能还显示用户原来选的那家。
+          model: actualModel,
+          // 降级来源。没降级时是 undefined，前端据此整块不显示；
+          // 带问号的可选字段也让老消息（存 localStorage 的）继续兼容。
+          fallbackFrom,
+          preset,
+          toolStats: {
+            ...stats,
+            budget: toolCallBudget,
+            research,
+          },
+          // v2 RAG ④：把本次检索命中的资料清单一起回传，供界面展示「引用资料」。
+          // 只带 4 个轻字段，不带正文 text —— 正文已经进过 instructions，
+          // 再传一遍纯属浪费 SSE 流量，而且界面也用不上。
+          // 数组顺序必须和 ragBlock 里注入的 [1] [2] 编号一致：
+          // 两边用的是同一个 hits，前端按下标 +1 显示就能对上号。
+          // 没命中时 hits 是空数组，这里就是 []，前端据此整块不显示。
+          // ⚠️ 必须和 usage / model / preset / toolStats 同级（最外层对象里），
+          //    塞进 toolStats 内部会变成 toolStats.citations，前端读不到。
+          citations: hits.map(h => ({
+            id: h.chunk.id,
+            title: h.chunk.title,
+            score: h.score,
+            matched: h.matched,
+          })),
+        };
+      },
+
+      // 流进行中的错误：除了翻成中文，也记一笔失败指标与结构化日志。
+      // 这一步之后状态码已经发出，只能把错误塞进流里（见文件头说明）。
+      onError: error => {
+        const text = explainError(error);
+        recordRequest({
+          at: Date.now(), route: 'chat', model: actualModel, outcome: 'error',
+          durationMs: Date.now() - startedAt, note: text.slice(0, 120),
+        });
+        logEvent({ event: 'chat_stream_error', model: actualModel, reason: text.slice(0, 120) });
+        return text;
+      },
     }),
     headers,
   });

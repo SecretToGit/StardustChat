@@ -11,8 +11,9 @@
  * 停止生成、把对话存到浏览器里（刷新不丢）、显示 token 用量和首字延迟，
  * 以及 v3 产品化补上的：首屏示例引导、窄屏适配、输入长度与失败提示边界、
  * 会话累计用量、把当前会话导出成 Markdown / JSON 文件。
- * L4 又加了「圆桌模式」：勾选多家模型、选轮数，让它们依次发言再汇总；
- * 界面上按「轮次 / 发言者」分组展示（详见 components/roundtable.tsx）。
+ * L4 又加了「多模型协作」：勾选多家模型，可选圆桌讨论（轮流发言再汇总）
+ * 或分工指派（起草 → 审校 → 定稿）；界面按「轮次 / 工序 / 发言者」分组展示
+ * （详见 components/roundtable.tsx）。
  *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
@@ -27,7 +28,7 @@
  *     → useChat 自动更新 messages，界面随之重渲染
  *     → 一轮结束（status 变 ready）后把消息写进 localStorage
  *
- * 【圆桌模式怎么复用这条链路，而没有第二个 useChat】
+ * 【多模型协作怎么复用这条链路，而没有第二个 useChat】
  *   transport 上的 prepareSendMessagesRequest 会在发请求前看一眼 body：
  *   带 roundtable 配置就把 api 换成 /api/roundtable，并把配置摊平进请求体；
  *   没带就原样走 /api/chat。所以 messages / status / error / stop / regenerate
@@ -88,6 +89,16 @@ type ModelOption = { id: string; label: string; configured: boolean };
 type ChatSession = { id: string; title: string; updatedAt: number };
 
 /**
+ * /api/metrics 返回里「界面要显示」的那几个数字。
+ * 只声明用到的字段：服务端以后加统计项，前端不用跟着改类型。
+ * 数字都是「本实例本次启动以来」的累计，重启 dev server 会清零。
+ */
+type MetricsView = {
+  requests: number; ok: number; errors: number; blocked: number;
+  totalTokens: number; fallbacks: number; turns: number;
+};
+
+/**
  * 挂在「一条助手消息」上的额外信息（metadata）。
  * 服务端在生成结束时把这些塞进流里，随消息传回前端并一起存进 localStorage。
  *
@@ -100,6 +111,7 @@ type ChatSession = { id: string; title: string; updatedAt: number };
  * 【每个字段各自干什么】
  *   usage     这条回答花了多少 token（输入 / 输出 / 合计）
  *   model     这条回答是哪个厂商生成的 —— 以后「多模型并排」靠它区分谁是谁
+ *   fallbackFrom 若发生自动降级，记下原本选的是哪家（英文代号）
  *   round     第几轮发言 —— 以后「圆桌讨论」靠它把同一轮的话归到一起
  *   preset    生成这条回答时用的哪个角色 —— 切角色不回溯历史，
  *             留着它才能在界面上标出「这条是翻译模式答的」
@@ -111,6 +123,10 @@ type ChatSession = { id: string; title: string; updatedAt: number };
 type ChatMetadata = {
   usage?: { inputTokens?: number; outputTokens?: number; totalTokens?: number };
   model?: string;
+  // 自动降级：服务端发现选中的厂商不可用（key 没配 / 地址缺失）时，
+  // 会按注册表顺序换一家，并在 finish 的 metadata 里记下「原本选的是谁」。
+  // 老消息没有这个字段，靠可选问号继续兼容。
+  fallbackFrom?: string;
   round?: number;
   preset?: string;
   toolStats?: {
@@ -143,6 +159,8 @@ type ChatMetadata = {
     turns?: number;      // 一共几次发言（含最后的汇总）
     completed?: number;  // 成功完成的发言数
     calls?: number;      // 实际模型调用次数
+    mode?: string;       // L4-B：'discuss' | 'pipeline'，老消息没有就是讨论模式
+    phases?: string[];   // 分工指派的阶段名（起草 / 审校 / 定稿）
   };
   /** L4 预留的「阶段」字段，和 model / round 是一组；老消息没有就是 undefined */
   stage?: string;
@@ -325,9 +343,13 @@ function roundtableMarkdown(message: ChatUIMessage): string {
     // 换轮时插一个小标题；同一轮的多家发言连续排列
     if (t.round !== currentRound) {
       currentRound = t.round;
-      lines.push('', `### ${t.stage === 'summary' ? '汇总' : `第 ${t.round} 轮`}`, '');
+      // 分工指派用「工序」标题，讨论用「轮次」标题，和界面组件同一套判断
+      const heading = t.phase
+        ? `${t.phase} · 第 ${t.round} 道工序`
+        : t.stage === 'summary' ? '汇总' : `第 ${t.round} 轮`;
+      lines.push('', `### ${heading}`, '');
     }
-    const badge = t.stage === 'summary' ? ' · 汇总' : '';
+    const badge = t.phase ? ` · ${t.phase}` : t.stage === 'summary' ? ' · 汇总' : '';
     const failed = t.status === 'failed';
     lines.push(`**${t.modelLabel}${badge}**${failed ? '（发言失败）' : ''}`, '');
     lines.push(failed ? (t.error ?? '发言失败') : (t.text.trim() || '（无文本内容）'), '');
@@ -425,12 +447,15 @@ export default function Home() {
   // 用字符串字面量类型，写错值 TypeScript 会直接报错，比 boolean 更容易扩展第三种模式。
   // 和 preset 一样是「只影响之后新发的消息」，不改历史，所以不需要存进 localStorage。
   const [mode, setMode] = useState<'chat' | 'research'>('chat');
-  // ── L4 圆桌模式的三个「界面配置」状态 ──────────────────────
+  // ── L4 多模型协作的「界面配置」状态 ────────────────────────
   // 它们只是用户勾选了什么，不读写 useChat 的 messages / status，
   // 所以不算往 Home() 里堆与单个 useChat 耦合的状态（当初为 L4 定的纪律③）。
-  const [roundtableOn, setRoundtableOn] = useState(false);   // 是否开启圆桌
+  const [roundtableOn, setRoundtableOn] = useState(false);   // 是否开启多模型模式
   const [rtModels, setRtModels] = useState<string[]>([]);      // 勾选参与的模型代号
-  const [rtRounds, setRtRounds] = useState(1);                 // 讨论轮数 1 或 2
+  const [rtRounds, setRtRounds] = useState(1);                 // 讨论轮数 1 或 2（仅 discuss 用）
+  // L4-B：编排模式。discuss=圆桌讨论，pipeline=起草/审校/定稿分工指派。
+  // 用字面量联合类型，写错模式名编辑器会直接标红。
+  const [rtMode, setRtMode] = useState<'discuss' | 'pipeline'>('discuss');
 
   const [sessions, setSessions] = useState<ChatSession[]>([]); // 左侧会话列表
   const [activeId, setActiveId] = useState('');               // 当前正在看的会话 id
@@ -493,7 +518,7 @@ export default function Home() {
         const base = { ...b, id, messages, trigger, messageId };
         const cfg = b.roundtable;
         if (!cfg || typeof cfg !== 'object') return { body: base };
-        // ...cfg 把 { models, rounds } 摊到顶层，正好是 /api/roundtable 期待的字段名；
+        // ...cfg 把 { models, rounds, mode } 摊到顶层，正好是 /api/roundtable 期待的字段名；
         // 同时保留 model / preset / mode，服务端只取自己需要的几个。
         return { api: '/api/roundtable', body: { ...base, ...(cfg as object) } };
       },
@@ -530,6 +555,39 @@ export default function Home() {
    * 不是新建的全局状态，符合「别往 Home() 堆耦合 useChat 的状态」这条纪律。
    */
   const sessionTotal = useMemo(() => sessionUsage(messages), [messages]);
+
+  /**
+   * 运行统计（可观测性）。和 sessionTotal 是两回事：
+   *   sessionTotal 只算「当前会话」的消息用量；
+   *   metrics 是「本实例、本次启动以来」所有请求的累计，来自 /api/metrics。
+   * 只取界面要显示的几个数字，不把整个指标对象搬进前端。
+   */
+  const [metrics, setMetrics] = useState<MetricsView | null>(null);
+  const [metricsError, setMetricsError] = useState(false);
+
+  /**
+   * loadMetrics()：拉一次指标。只在首屏和用户点「刷新」时调用，不做轮询 ——
+   * 这些数字是累计值，几秒变一次没有意义，别给接口添无谓请求。
+   * setState 发生在 await 之后（微任务），符合「不在 useEffect 同步体里 setState」的 lint 规则。
+   */
+  async function loadMetrics() {
+    try {
+      const res = await fetch('/api/metrics');
+      if (!res.ok) throw new Error('metrics unavailable');
+      const data = await res.json() as MetricsView;
+      setMetrics(data);
+      setMetricsError(false);
+    } catch {
+      setMetricsError(true);
+    }
+  }
+
+  // 首屏拉一次。包在 queueMicrotask 里是为了满足 lint 规则
+  // 「不在 useEffect 同步体里 setState」（见文件顶部说明）；
+  // loadMetrics 不读任何组件状态，所以 [] 依赖不会锁死旧值。
+  useEffect(() => {
+    queueMicrotask(() => { void loadMetrics(); });
+  }, []);
 
   /**
    * 副作用 ②：挂载时从 localStorage 恢复「会话列表 + 当前会话的消息」。
@@ -685,7 +743,7 @@ export default function Home() {
     // transport 的 prepareSendMessagesRequest 看到 body.roundtable 就改道 /api/roundtable。
     // 不把它写进 transport 的构造参数，是为了避开 useMemo([]) 的闭包陷阱。
     const rtBody = roundtableOn && rtModels.length >= 2
-      ? { roundtable: { models: rtModels, rounds: rtRounds } }
+      ? { roundtable: { models: rtModels, rounds: rtRounds, mode: rtMode } }
       : {};
     void sendMessage({ text }, { body: { model: selected, preset, mode, ...rtBody } });
 
@@ -714,7 +772,7 @@ export default function Home() {
     // 圆桌消息重试时也要带配置，否则 regenerate 会退回普通聊天接口，
     // 变成「同样的消息，重试后却只有一家回答」。和 submit() 保持同一份写法。
     const rtBody = roundtableOn && rtModels.length >= 2
-      ? { roundtable: { models: rtModels, rounds: rtRounds } }
+      ? { roundtable: { models: rtModels, rounds: rtRounds, mode: rtMode } }
       : {};
     void regenerate({ body: { model: selected, preset, mode, ...rtBody } });
   }
@@ -837,7 +895,8 @@ export default function Home() {
    * <aside>  窄屏占满宽度，且整体限高 45vh、超出可滚动，
    *          避免会话一多就把聊天区挤没；宽屏恢复 w-48 固定侧栏。
    *          内容：「＋ 新建会话」→ 会话列表 → 角色 / 模型 / 模式三个下拉
-   *          → L4 圆桌配置（开关 + 多选 + 轮数）→ 会话统计与导出。
+   *          → L4 多模型协作配置（开关 + 编排模式 + 多选 + 轮数）→ 会话统计与导出
+   *          → 运行统计（本实例累计指标，来自 /api/metrics）。
    * <section> 占剩余宽度与高度；min-h-0 是关键 —— 没有它，里面消息区的
    *           overflow-y-auto 在 flex 容器里不会生效，长对话会把整页撑长。
    *
@@ -911,20 +970,32 @@ export default function Home() {
           </select>
         </div>
 
-        {/* ── L4 圆桌讨论配置 ────────────────────────────────
-            开关 + 模型多选 + 轮数，属于「这一轮怎么生成」的设置，
-            所以放在模式下面、会话统计上面。
-            生成中全部禁用：中途改勾选会让正在跑的那场讨论和界面不一致。 */}
+        {/* ── L4 多模型协作配置 ────────────────────────────────
+            开关 + 编排模式 + 模型多选 + 轮数（仅讨论模式），
+            属于「这一轮怎么生成」的设置，所以放在模式下面、会话统计上面。
+            生成中全部禁用：中途改勾选会让正在跑的那场协作和界面不一致。 */}
         <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
           <label className="flex items-start gap-2">
             {/* 用原生 checkbox：a11y 上自带可聚焦、可用空格切换，比自绘按钮省事 */}
             <input type="checkbox" checked={roundtableOn} disabled={busy}
               onChange={e => setRoundtableOn(e.target.checked)} className="mt-0.5" />
-            <span>圆桌讨论（多家模型依次发言再汇总）</span>
+            <span>多模型协作（圆桌讨论 / 分工指派）</span>
           </label>
 
           {roundtableOn && (
             <div className="mt-1 flex flex-col gap-1">
+              {/* L4-B 编排模式：两种模式共用下面同一批模型勾选，
+                  只是把 mode 一起摊进请求体，由后端换一份发言计划。 */}
+              <div className="flex items-center gap-2">
+                <label htmlFor="rt-mode" className="text-zinc-500">编排</label>
+                <select id="rt-mode" value={rtMode} disabled={busy}
+                  onChange={e => setRtMode(e.target.value as 'discuss' | 'pipeline')}
+                  className="rounded border px-2 py-1 text-xs">
+                  <option value="discuss">圆桌讨论（轮流发言 + 汇总）</option>
+                  <option value="pipeline">分工指派（起草 → 审校 → 定稿）</option>
+                </select>
+              </div>
+
               <div className="text-zinc-500">
                 参与模型（至少 {MIN_MODELS} 家，最多 {MAX_MODELS} 家）
               </div>
@@ -952,25 +1023,30 @@ export default function Home() {
                 ))}
               </div>
 
-              <div className="mt-1 flex items-center gap-2">
-                <span className="text-zinc-500">轮数</span>
-                <select value={rtRounds} disabled={busy}
-                  onChange={e => setRtRounds(Number(e.target.value))}
-                  className="rounded border px-2 py-1 text-xs">
-                  {/* 1 / 2 对应 lib/roundtable.ts 的 MAX_ROUNDS=2，改上限时这里要同步 */}
-                  <option value={1}>1 轮</option>
-                  <option value={2}>2 轮（交叉回应）</option>
-                </select>
-              </div>
+              {/* 轮数只有讨论模式用得上；分工指派是固定三道工序，没有轮数概念。 */}
+              {rtMode === 'discuss' && (
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="text-zinc-500">轮数</span>
+                  <select value={rtRounds} disabled={busy}
+                    onChange={e => setRtRounds(Number(e.target.value))}
+                    className="rounded border px-2 py-1 text-xs">
+                    {/* 1 / 2 对应 lib/roundtable.ts 的 MAX_ROUNDS=2，改上限时这里要同步 */}
+                    <option value={1}>1 轮</option>
+                    <option value={2}>2 轮（交叉回应）</option>
+                  </select>
+                </div>
+              )}
 
               {/* 不足 2 家时给出明确原因，同时 submit() 里也有一道守卫 */}
               {rtModels.length < MIN_MODELS && (
                 <div className="text-red-600 dark:text-red-400">
-                  至少选择 {MIN_MODELS} 家模型才能开始圆桌
+                  至少选择 {MIN_MODELS} 家模型才能开始协作
                 </div>
               )}
               <div className="text-zinc-400 opacity-80">
-                圆桌不联网、不调用工具；按发言次数计费
+                {rtMode === 'pipeline'
+                  ? '起草 / 审校 / 定稿分给不同模型，后一阶段看得到前一阶段产出'
+                  : '圆桌不联网、不调用工具；按发言次数计费'}
               </div>
             </div>
           )}
@@ -1003,6 +1079,27 @@ export default function Home() {
           </div>
         </div>
 
+        {/* 运行统计（可观测性）：数据来自 /api/metrics，是「本实例本次启动以来」的累计值。
+            和上面「本会话累计」的区别：一个只算当前会话，一个算整个服务进程。
+            只做「首屏 + 手动刷新」，不轮询，避免无谓请求。 */}
+        <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-zinc-500">运行统计（本实例）</span>
+            <button type="button" onClick={() => void loadMetrics()}
+              className="rounded border px-2 py-0.5 hover:text-zinc-600 dark:hover:text-zinc-200">刷新</button>
+          </div>
+          {metricsError ? (
+            <div className="text-zinc-400 opacity-70">指标接口暂不可用</div>
+          ) : metrics ? (
+            <div className="text-zinc-400">
+              <div>请求 {metrics.requests} · 成功 {metrics.ok} · 失败 {metrics.errors} · 挡下 {metrics.blocked}</div>
+              <div className="opacity-80">{metrics.totalTokens} tokens · 降级 {metrics.fallbacks} 次 · 发言 {metrics.turns} 块</div>
+            </div>
+          ) : (
+            <div className="text-zinc-400 opacity-70">读取中…</div>
+          )}
+        </div>
+
       </aside>
 
       <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
@@ -1021,7 +1118,7 @@ export default function Home() {
               <h2 className="text-lg font-semibold">你好，我是 StardustChat</h2>
               <p className="mt-2 text-sm text-zinc-500">
                 可以普通聊天、联网查证、检索本地知识库、切换角色和模型；
-                也能在左侧打开「圆桌讨论」，让多家模型依次发言再汇总。
+                也能在左侧打开「多模型协作」，让多家模型轮流讨论，或分阶段起草、审校、定稿。
                 点一个示例开始，或者直接在下面输入框里提问。
               </p>
 
@@ -1139,6 +1236,16 @@ export default function Home() {
                     <span className="opacity-60">· {presetLabel(message.metadata.preset)}</span>
                   )}
 
+                  {/* 自动降级标记：选中的厂商创建模型对象失败时，
+                      服务端按注册表顺序换一家，并把「原本选的是谁」写进 metadata。
+                      显示中文名而不是英文代号：options 来自 /api/models，
+                      万一那个厂商后来被删了，兜底显示原始代号。 */}
+                  {message.metadata?.fallbackFrom && (
+                    <span className="opacity-60">
+                      {`· 已自动从 ${options.find(o => o.id === message.metadata?.fallbackFrom)?.label ?? message.metadata.fallbackFrom} 切换到 ${options.find(o => o.id === message.metadata?.model)?.label ?? message.metadata?.model ?? '其他模型'}`}
+                    </span>
+                  )}
+
                   {/* 研究模式标记：服务端在 finish 时回写 toolStats.research，
                       普通聊天是 false、老消息没有这个字段，两种情况都不显示。
                       为什么还要单独标：工具统计只在「真的调过工具」时才出现，
@@ -1153,7 +1260,9 @@ export default function Home() {
                       所以放在消息级操作栏，而不是某一块发言的卡片里。 */}
                   {message.metadata?.roundtable && (
                     <span className="opacity-60">
-                      {`· 圆桌 ${message.metadata.roundtable.models?.length ?? '—'} 家 · ${message.metadata.roundtable.rounds ?? '—'} 轮 · ${message.metadata.roundtable.turns ?? '—'} 次发言`}
+                      {message.metadata.roundtable.mode === 'pipeline'
+                        ? `· 分工指派 ${message.metadata.roundtable.phases?.join(' → ') || '起草 → 审校 → 定稿'} · ${message.metadata.roundtable.turns ?? '—'} 道工序`
+                        : `· 圆桌 ${message.metadata.roundtable.models?.length ?? '—'} 家 · ${message.metadata.roundtable.rounds ?? '—'} 轮 · ${message.metadata.roundtable.turns ?? '—'} 次发言`}
                     </span>
                   )}
                 </div>

@@ -4,8 +4,14 @@
  * ============================================================
  *
  * 【这个文件是干什么的】
- * 接收「问题 + 选了哪几家 + 讨论几轮 + 角色」，让几家模型依次发言，
- * 最后汇总出一份结论，边生成边用 SSE 推给浏览器。
+ * 接收「问题 + 选了哪几家 + 讨论几轮 + 角色 + 编排模式」，让几家模型依次工作，
+ * 边生成边用 SSE 推给浏览器。
+ *
+ * 【L4-B 两种模式】
+ *   discuss ：多家轮流发言 → 交叉回应 → 汇总共识/分歧（原有行为）
+ *   pipeline：起草 → 审校 → 定稿，三阶段分给不同模型，后一阶段看得到前一阶段产出
+ * 接口层只做「按模式换一份 plans」，其余循环、提示词构造、data-* 片段、
+ * 累计用量、错误容灾全部复用，所以旧模式零回归。
  *
  * 【和普通聊天接口的区别】
  *   /api/chat      ：一次请求 → 一个模型 → 一条助手消息
@@ -29,6 +35,7 @@
  * 【无状态与成本防线】
  * - 所有统计（累计用量、已完成发言）都是 POST 函数内的局部变量；
  * - 参与模型必须来自 available() 且 configured，轮数 1~2，最多 3 家；
+ *   模式只能是 discuss / pipeline，非法值在 parseRoundtable 就被挡下；
  * - 每次发言 maxOutputTokens 600，问题与上下文都有字符上限；
  * - 默认**不注册任何工具**，圆桌不花 Tavily 额度；
  * - 整体 90 秒超时 + 每 IP 独立限流，req.signal 断开即中止。
@@ -44,9 +51,14 @@ import {
 import { available, resolveModel } from '@/lib/models';
 import { instructionsOf } from '@/lib/presets';
 import { checkRateLimit } from '@/lib/rate-limit';
+// 可观测性：和普通聊天共用一份进程内指标与结构化日志。
+// 只记数字、英文代号和中文简述，绝不记请求正文或 key。
+import { logEvent, recordRequest, bumpCounter } from '@/lib/observability';
 import {
   parseRoundtable,
   planTurns,
+  planPipelineTurns,
+  PIPELINE_PHASES,
   buildPrompt,
   instructionsFor,
   MAX_QUESTION_CHARS,
@@ -133,6 +145,17 @@ function explain(error: unknown): string {
 }
 
 export async function POST(req: Request) {
+  // 记下请求进来的时刻，最后统计整场圆桌耗时（可观测性）。
+  const startedAt = Date.now();
+
+  /** 被限流 / 校验挡下时统一记一笔，避免四个 400 分支各写一遍 */
+  const recordBlocked = (reason: string) => {
+    recordRequest({
+      at: Date.now(), route: 'roundtable', outcome: 'blocked',
+      durationMs: Date.now() - startedAt, note: reason,
+    });
+  };
+
   // ⓪ 限流：和 /api/chat 用同一个纯逻辑模块，但 key 加前缀分开计数。
   // 圆桌一次请求会串行调好几次模型，不该挤占普通聊天的 10 次名额；
   // 反过来普通聊天打太多次也不该影响圆桌。仍是进程内、重启清零的软防线。
@@ -140,6 +163,8 @@ export async function POST(req: Request) {
   const ip = forwarded?.split(',')[0]?.trim() || 'local';
   const limit = checkRateLimit(`roundtable:${ip}`);
   if (!limit.allowed) {
+    recordBlocked('圆桌限流挡下');
+    logEvent({ event: 'roundtable_blocked', reason: 'rate_limit' });
     return new Response(`圆桌请求太频繁，请约 ${limit.retryAfter} 秒后再试。`, {
       status: 429,
       headers: { 'Retry-After': String(limit.retryAfter) },
@@ -151,6 +176,7 @@ export async function POST(req: Request) {
   try {
     payload = await req.json();
   } catch {
+    recordBlocked('请求体不是合法 JSON');
     return new Response('请求体不是合法的 JSON。', { status: 400 });
   }
   const messages = Array.isArray(payload.messages) ? payload.messages as UIMessage[] : [];
@@ -159,16 +185,31 @@ export async function POST(req: Request) {
   // 这样「选了没配 key 的厂商」在解析阶段就被挡下，不会走到 resolveModel 才发现。
   const usable = available().filter(m => m.configured);
   const parsed = parseRoundtable(payload, usable);
-  if (!parsed.ok) return new Response(parsed.error, { status: 400 });
+  if (!parsed.ok) {
+    recordBlocked(parsed.error.slice(0, 120));
+    return new Response(parsed.error, { status: 400 });
+  }
   const config = parsed.config;
 
   // ③ 本轮问题。空问题没必要让 3 家模型空转。
   const question = lastUserText(messages);
-  if (!question) return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
+  if (!question) {
+    recordBlocked('没有可发送的用户消息');
+    return new Response('没有可发送的用户消息，请重新输入。', { status: 400 });
+  }
 
   const labels = new Map(usable.map(m => [m.id, m.label]));
-  const plans = planTurns(config, labels);
+  // L4-B：两种编排模式只是「换一份发言计划」。
+  // discuss 走原来的轮次 + 汇总；pipeline 走起草 → 审校 → 定稿三阶段。
+  // 下面 for 循环、buildPrompt、data-* 片段、metadata 全都照旧复用。
+  const isPipeline = config.mode === 'pipeline';
+  const plans = isPipeline ? planPipelineTurns(config, labels) : planTurns(config, labels);
+  const phases = isPipeline ? PIPELINE_PHASES.map(p => p.label) : [];
   const history = collectHistory(messages);
+  logEvent({
+    event: 'roundtable_start', mode: config.mode ?? 'discuss',
+    models: config.models, rounds: config.rounds, turns: plans.length,
+  });
 
   // ④ 超时信号：浏览器断开（req.signal）或 90 秒到点，都能取消尚在进行的模型请求。
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
@@ -183,7 +224,17 @@ export async function POST(req: Request) {
   const stream = createUIMessageStream({
     // onError 只兜住 execute 里没被我们 try/catch 接住的异常，
     // 返回的中文会变成流里的 error 片段，前端 errorText() 原样显示。
-    onError: explain,
+    // execute 里没被各家 try/catch 接住的异常会走到这里。
+    // 除了翻成中文，也记一笔失败指标（单家失败不进这里，那块自己标 failed）。
+    onError: error => {
+      const text = explain(error);
+      recordRequest({
+        at: Date.now(), route: 'roundtable', outcome: 'error',
+        durationMs: Date.now() - startedAt, note: text.slice(0, 120),
+      });
+      logEvent({ event: 'roundtable_error', reason: text.slice(0, 120) });
+      return text;
+    },
     execute: async ({ writer }) => {
       // 一次 start：告诉客户端「新建一条助手消息」。
       // roundtable 字段放进 metadata，身份信息不塞正文 —— 沿用项目一贯约定。
@@ -195,6 +246,8 @@ export async function POST(req: Request) {
             models: config.models,
             rounds: config.rounds,
             turns: plans.length,
+            mode: config.mode ?? 'discuss',
+            phases,
           },
         },
       });
@@ -275,6 +328,8 @@ export async function POST(req: Request) {
           };
           writer.write({ type: 'data-roundtable', id: plan.id, data: done });
           completed.push(done);
+          // 累计「成功完成的发言块」数，供 /api/metrics 查看。
+          bumpCounter('turns');
         } catch (error) {
           // 一家失败不拖垮整场：把中文原因写在这一块上，继续下一位。
           // 这正是「多厂商」的实际好处之一 —— 天然容灾。
@@ -287,6 +342,25 @@ export async function POST(req: Request) {
           writer.write({ type: 'data-roundtable', id: plan.id, data: failed });
         }
       }
+
+      // 整场结束：把这一笔请求记进指标与日志。
+      // 圆桌即使有个别发言 failed 也算 ok —— 流正常走完了、用户拿到了内容；
+      // 「几块完成 / 共几块」放在 note 与 roundtable metadata 里，信息不丢。
+      recordRequest({
+        at: Date.now(), route: 'roundtable', outcome: 'ok',
+        durationMs: Date.now() - startedAt,
+        usage: {
+          inputTokens: total.inputTokens,
+          outputTokens: total.outputTokens,
+          totalTokens: total.totalTokens,
+        },
+        note: `${completed.length}/${plans.length} 块发言完成`,
+      });
+      logEvent({
+        event: 'roundtable_finish', models: config.models,
+        turns: plans.length, completed: completed.length,
+        tokens: total.totalTokens, durationMs: Date.now() - startedAt,
+      });
 
       // 一次 finish：把整场累计用量与配置回写到消息 metadata。
       // 客户端的 metadata 是「合并」语义，所以 start 里给的 roundtable 仍在。
@@ -306,6 +380,8 @@ export async function POST(req: Request) {
             turns: plans.length,
             completed: completed.length,
             calls: total.calls,
+            mode: config.mode ?? 'discuss',
+            phases,
           },
         },
       });
@@ -318,6 +394,7 @@ export async function POST(req: Request) {
     headers: {
       'X-Roundtable-Models': config.models.join(','),
       'X-Roundtable-Turns': String(plans.length),
+      'X-Roundtable-Mode': config.mode ?? 'discuss',
       'X-RateLimit-Remaining': String(limit.remaining),
     },
   });
