@@ -48,6 +48,10 @@
 // 本文件会被 node --test --experimental-strip-types 直接执行，那一层不认 '@/' 别名。
 // tsconfig 开了 allowImportingTsExtensions，Next 的 bundler 解析同样没问题。
 import { cleanLimits, limitOf, type LimitOverrides } from './limits.ts';
+// 制作图片是另一套厂商清单：会出图的模型与会聊天的模型通常不是同一个。
+// 这里只借它的清洗函数与类型，本文件不去 import 任何会读环境变量的模块。
+// 详细规则见 lib/image.ts 的文件头说明。
+import { cleanImageProviders, type ImageProvider } from './image.ts';
 
 // ── 一组上限常量 ────────────────────────────────────────────
 // 为什么要有上限：localStorage 和请求体都可能有坏数据或被人手改坏，
@@ -57,6 +61,10 @@ import { cleanLimits, limitOf, type LimitOverrides } from './limits.ts';
 export const MAX_PROVIDERS = 12;
 /** 一次请求最多带几家的配置（圆桌最多 3 家 + 降级候选，6 家足够） */
 export const MAX_REQUEST_PROVIDERS = 6;
+/** 设置页最多能存几家出图厂商（硬边界；设置页实际可调值来自 imageMaxProviders） */
+export const MAX_IMAGE_PROVIDERS = 20;
+/** 一次出图请求最多带几家图片厂商（正常只用选中的那一家，2 家留余量） */
+export const MAX_REQUEST_IMAGE_PROVIDERS = 2;
 /** 厂商显示名最长字数 */
 export const MAX_LABEL_CHARS = 40;
 /** 接口地址最长字数 */
@@ -110,6 +118,8 @@ export type ProviderSetting = {
  * UserSettings：整份设置。字段刻意很少，方便存 localStorage 与导出。
  * limits 是「数值限制」的覆盖值（只存与默认值不同的项），详见 lib/limits.ts。
  * 它不含任何密钥，所以脱敏导出时照样保留。
+ * imageProviders 是「制作图片」专用的另一套厂商清单（image- 前缀），
+ * 和上面聊天用的 providers 完全分开，见 lib/image.ts 的说明。
  */
 export type UserSettings = {
   providers: ProviderSetting[];
@@ -117,6 +127,8 @@ export type UserSettings = {
   tavilyApiKey: string;
   /** 用户在设置页调过的限制值；空对象 = 全用默认 */
   limits: LimitOverrides;
+  /** 出图厂商清单；老版本设置文件没有这个字段，cleanSettings 会补成空数组 */
+  imageProviders: ImageProvider[];
 };
 
 /** ByokPayload：随一次 POST 请求带过去的最小配置。形状与 UserSettings 一致 */
@@ -124,6 +136,7 @@ export type ByokPayload = {
   providers: ProviderSetting[];
   tavilyApiKey: string;
   limits: LimitOverrides;
+  imageProviders: ImageProvider[];
 };
 
 /** 服务端清单项：和 /api/models 的 available() 返回形状完全一致 */
@@ -249,13 +262,16 @@ export function cleanSettings(raw: unknown): UserSettings {
     providers,
     tavilyApiKey: cleanText(o.tavilyApiKey, MAX_API_KEY_CHARS),
     limits: cleanLimits(o.limits),
+    // 老设置文件里没有 imageProviders：cleanImageProviders(undefined) 返回空数组，
+    // 所以导入旧文件不会报错、也不会凭空造出厂商。
+    imageProviders: cleanImageProviders(o.imageProviders, MAX_IMAGE_PROVIDERS),
   };
 }
 
 /**
  * cleanByokPayload(raw)：服务端用的清洗入口。
- * 复用 cleanSettings 保证前后端规则一字不差，再收紧到「一次请求最多 6 家」，
- * 防止有人手工构造一个超大的请求体。
+ * 复用 cleanSettings 保证前后端规则一字不差，再收紧到「一次请求最多 6 家聊天厂商
+ * + 2 家出图厂商」，防止有人手工构造一个超大的请求体。
  */
 export function cleanByokPayload(raw: unknown): ByokPayload {
   const s = cleanSettings(raw);
@@ -263,6 +279,7 @@ export function cleanByokPayload(raw: unknown): ByokPayload {
     providers: s.providers.slice(0, MAX_REQUEST_PROVIDERS),
     tavilyApiKey: s.tavilyApiKey,
     limits: s.limits,
+    imageProviders: s.imageProviders.slice(0, MAX_REQUEST_IMAGE_PROVIDERS),
   };
 }
 
@@ -331,6 +348,28 @@ export function byokForRequest(
     providers,
     tavilyApiKey: withTavily ? settings.tavilyApiKey : '',
     limits: cleanLimits(settings.limits),
+    // 聊天请求不需要出图厂商，这里给空数组：坚持「只带本次可能用到的 key」。
+    // 图片工作台走下面的 imageForRequest()，不会把图片 key 混进聊天请求。
+    imageProviders: [],
+  };
+}
+
+/**
+ * imageForRequest(settings, id)：出图请求专用的最小配置。
+ * 只有选中的那一家会被带过去（且必须启用 + 有 key），聊天厂商一把都不带。
+ * 为什么单独一个函数：出图与聊天是两套厂商清单，混在一起用
+ * byokForRequest 会把不相关的聊天 key 也塞进 /api/image 的请求体。
+ * 服务端仍会用 cleanByokPayload 再洗一遍，双保险。
+ */
+export function imageForRequest(settings: UserSettings, id: string): ByokPayload {
+  return {
+    providers: [],
+    tavilyApiKey: '',
+    limits: cleanLimits(settings.limits),
+    imageProviders: cleanImageProviders(
+      settings.imageProviders.filter(p => p.id === id && p.enabled && Boolean(p.apiKey)),
+      MAX_REQUEST_IMAGE_PROVIDERS,
+    ),
   };
 }
 
@@ -387,7 +426,8 @@ export function tavilyKeyFor(payload: ByokPayload): string {
  * 这里直接用整份已清洗的设置查，和 cleanByokPayload 后的服务端口径一致。
  */
 export function budgetOfSettings(settings: UserSettings, id: string): number {
-  return contextBudgetFor({ providers: settings.providers, tavilyApiKey: '', limits: settings.limits }, id);
+  // 这里手动拼一份最小 ByokPayload：只查上下文预算，不需要任何图片厂商配置。
+  return contextBudgetFor({ providers: settings.providers, tavilyApiKey: '', limits: settings.limits, imageProviders: [] }, id);
 }
 
 // ── 设置的导入 / 导出 ───────────────────────────────────────
@@ -405,6 +445,8 @@ export function exportSettings(settings: UserSettings, withKeys: boolean, now = 
         providers: settings.providers.map(p => ({ ...p, apiKey: '' })),
         tavilyApiKey: '',
         limits: settings.limits,   // 限制值不是密钥，脱敏导出照样带走
+        // 出图厂商的 key 也必须一起抹掉：地址 / 模型名 / 显示名属于「骨架」，可以分享
+        imageProviders: settings.imageProviders.map(p => ({ ...p, apiKey: '' })),
       };
   return JSON.stringify({
     app: 'StardustChat',

@@ -68,6 +68,14 @@ export const LIMIT_KEYS = [
   'fetchTimeoutMs',
   'fetchContentChars',
   'fetchMaxUrls',
+  // 图片制作（新增的一整个能力，和联网工具一样都归「随请求生效」）
+  'imagePromptChars',
+  'imageMaxCount',
+  'imageTimeoutMs',
+  'imageMaxResults',
+  'imageMaxBase64Chars',
+  'imageHistoryItems',
+  'imageMaxProviders',
   // 收敛与账本
   'convergenceItems',
   'convergenceClaimChars',
@@ -123,6 +131,7 @@ export type LimitOverrides = Partial<Record<LimitKey, number>>;
 export const GROUP_CHAT = '聊天与上下文';
 export const GROUP_ROUNDTABLE = '多模型圆桌';
 export const GROUP_TOOLS = '联网工具';
+export const GROUP_IMAGE = '图片制作';
 export const GROUP_CONVERGENCE = '收敛与账本';
 export const GROUP_CLIENT = '本机界面';
 export const GROUP_SERVER = '服务端全局';
@@ -263,6 +272,46 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     key: 'searchMaxResults', label: '搜索结果最多几条', group: GROUP_TOOLS,
     fallback: 10, min: 1, max: 20, unit: '条', scope: 'request', envName: '',
     note: '模型可以指定想拿几条结果，这里是把它的要求再夹一次的天花板。',
+  },
+
+  // ── 图片制作 ──────────────────────────────────────────────
+  // 这一组是后加的「制作图片」能力专用的限制。和聊天一样，钱由使用者自己付，
+  // 所以提示词长度、张数、超时、返回大小全部开放；只有「历史条数 / 厂商数」
+  // 是本机界面级，不影响服务端成本。
+  {
+    key: 'imagePromptChars', label: '图片提示词字数', group: GROUP_IMAGE,
+    fallback: 4_000, min: 100, max: 100_000, unit: '字符', scope: 'request', envName: '',
+    note: '一次生成请求里提示词最多多少字。调大能让厂商收到更详细的画面描述，也会略微增加费用。',
+  },
+  {
+    key: 'imageMaxCount', label: '一次最多生成几张', group: GROUP_IMAGE,
+    fallback: 1, min: 1, max: 10, unit: '张', scope: 'request', envName: '',
+    note: '请求体里 n 的天花板。图片按张计费，调大前先想清楚成本；界面上的张数选择器也用它。',
+  },
+  {
+    key: 'imageTimeoutMs', label: '图片生成超时', group: GROUP_IMAGE,
+    fallback: 60_000, min: 5_000, max: 600_000, unit: '毫秒', scope: 'request', envName: '',
+    note: '出图通常比聊天慢，所以默认给 60 秒。调得比托管平台的执行时间上限还大时，仍以平台为准。',
+  },
+  {
+    key: 'imageMaxResults', label: '返回图片最多几张', group: GROUP_IMAGE,
+    fallback: 10, min: 1, max: 20, unit: '张', scope: 'request', envName: '',
+    note: '厂商返回的 data 数组最多取几条，防止异常响应把浏览器撑爆。',
+  },
+  {
+    key: 'imageMaxBase64Chars', label: '单张 base64 上限', group: GROUP_IMAGE,
+    fallback: 4_000_000, min: 10_000, max: 40_000_000, unit: '字符', scope: 'request', envName: '',
+    note: '有些厂商直接返回 b64_json 而不是网址。超过这个长度的图片会被丢掉并给中文提示，避免超大响应占满内存。',
+  },
+  {
+    key: 'imageHistoryItems', label: '本机保留几条出图记录', group: GROUP_IMAGE,
+    fallback: 12, min: 1, max: 100, unit: '条', scope: 'client', envName: '',
+    note: '图片工作台把最近几次生成的图片存本机，刷新后仍在。每条都含图片数据，调太大容易碰上浏览器存储上限。',
+  },
+  {
+    key: 'imageMaxProviders', label: '最多添加几家图片厂商', group: GROUP_IMAGE,
+    fallback: 8, min: 1, max: 20, unit: '家', scope: 'client', envName: '',
+    note: '设置页里可以添加多家支持 /images/generations 的 OpenAI 兼容端点，各自填自己的 key 与模型名。',
   },
 
   // ── 收敛与账本 ────────────────────────────────────────────

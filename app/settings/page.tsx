@@ -11,9 +11,11 @@
  *   ① 联网搜索 / 网页抓取用的 Tavily key
  *   ② 内置 6 家厂商的覆盖配置（换 key、换接口地址、换模型名、调上下文上限）
  *   ③ 自己新增厂商（名称 + 接口地址 + 模型名 + key + 参数）
- *   ④ 「限制与预算」：项目里所有写死的数值上限（圆桌单次发言输出、上下文预算、
- *      超时、限流、草稿字数……）都登记在 lib/limits.ts，这里按分组自动生成表单，
- *      默认值一字不改，用户想调哪一项就调哪一项。
+ *   ④ 图片厂商：制作图片用的另一套清单（地址 + 出图模型名 + key），
+ *      和聊天厂商分开，避免把聊天 key 发到出图端点去
+ *   ⑤ 「限制与预算」：项目里所有写死的数值上限（圆桌单次发言输出、上下文预算、
+ *      超时、限流、草稿字数、图片提示词与张数……）都登记在 lib/limits.ts，
+ *      这里按分组自动生成表单，默认值一字不改，用户想调哪一项就调哪一项。
  *
  * 【密钥存哪、会不会泄露】
  * 全部只存**当前浏览器**的 localStorage（键名 SETTINGS_KEY），不上传、不写服务端文件。
@@ -62,6 +64,9 @@ import {
 // 限制注册表：表单的定义、默认值、允许范围、分组、环境变量文本全从这里来。
 // 设置页不自己抄一份数字，避免「界面显示的范围」和「服务端真正夹的范围」对不上。
 import { limitOf, limitGroups, envLines, type LimitOverrides, type LimitKey, type LimitDef } from '@/lib/limits';
+// 图片制作的纯逻辑：厂商形状、默认地址 / 模型名、id 前缀都从这里来，
+// 设置页不自己抄一份常量，与服务端 /api/image 用的是同一份规则。
+import { IMAGE_PREFIX, DEFAULT_IMAGE_BASE_URL, DEFAULT_IMAGE_MODEL, type ImageProvider } from '@/lib/image';
 
 /** 内置 6 家在界面上的中文名，和 lib/models.ts 的 MODELS 表一致 */
 const BUILTIN_LABELS: Record<string, string> = {
@@ -192,6 +197,77 @@ function ProviderCard({
 }
 
 /**
+ * ImageProviderCard：一家「出图厂商」的编辑卡片（纯展示，自己不存状态）。
+ *
+ * 和上面聊天厂商的 ProviderCard 是同一套写法，但字段更少：
+ * 出图端点只需要「地址 + 模型名 + key」，没有上下文预算 / 输出 token 这类
+ * 聊天专属参数。密钥输入框同样刻意不受控（defaultValue=""），
+ * 绝不把已存的明文 key 填回界面上。
+ *
+ * 【为什么地址和模型名都有默认值提示】
+ * 留空地址 = OpenAI 官方兼容地址，留空模型名 = gpt-image-1；
+ * 但用户要接的是自己那家中转站 / 本地出图服务时，改成自己的即可。
+ */
+function ImageProviderCard({ item, onChange, onRemove }: {
+  item: ImageProvider;
+  onChange: (next: ImageProvider) => void;
+  onRemove: (id: string) => void;
+}) {
+  // patch：只改一个字段，其余原样保留；展开语法造一份新对象，React 才能发现变化
+  const patch = (p: Partial<ImageProvider>) => onChange({ ...item, ...p });
+  return (
+    <details className="rounded border px-3 py-2 text-sm">
+      <summary className="cursor-pointer">
+        {item.label || item.id}
+        <span className="ml-2 text-xs text-zinc-400">{maskKey(item.apiKey)}</span>
+        {!item.enabled && <span className="ml-2 text-xs text-amber-600 dark:text-amber-400">· 已停用</span>}
+      </summary>
+      <div className="mt-3 flex flex-col gap-2">
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          显示名
+          <input value={item.label} onChange={e => patch({ label: e.target.value })}
+            placeholder="例如：我的出图端点" maxLength={40}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          API key（留空表示不修改，当前 {maskKey(item.apiKey)}）
+          <input type="password" defaultValue="" onChange={e => patch({ apiKey: e.target.value })}
+            placeholder={item.apiKey ? `当前：${maskKey(item.apiKey)}` : '还没填 key'}
+            autoComplete="off" className="rounded border px-2 py-1 text-sm" />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          接口地址 baseURL（留空 = {DEFAULT_IMAGE_BASE_URL}）
+          <input value={item.baseURL} onChange={e => patch({ baseURL: e.target.value })}
+            placeholder={DEFAULT_IMAGE_BASE_URL} maxLength={300}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+        <label className="flex flex-col gap-1 text-xs text-zinc-500">
+          出图模型名（留空 = {DEFAULT_IMAGE_MODEL}）
+          <input value={item.model} onChange={e => patch({ model: e.target.value })}
+            placeholder={DEFAULT_IMAGE_MODEL} maxLength={120}
+            className="rounded border px-2 py-1 text-sm" />
+        </label>
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-1">
+            <input type="checkbox" checked={item.enabled}
+              onChange={e => patch({ enabled: e.target.checked })} />
+            启用（关掉可保留配置但暂时不用）
+          </label>
+          <button type="button" onClick={() => onRemove(item.id)}
+            className="rounded border px-2 py-1 text-zinc-500 hover:text-red-600 dark:hover:text-red-400">
+            删除这家
+          </button>
+        </div>
+        <p className="text-xs leading-relaxed text-zinc-400">
+          会去请求这个地址下的 /images/generations，请只填你自己信任的端点。
+          尺寸 / 质量 / 张数等参数在「制作图片」页选，上限在下面的「图片制作」组里调。
+        </p>
+      </div>
+    </details>
+  );
+}
+
+/**
  * LimitRow：一条限制的数字输入框（纯展示，自己不存状态）。
  *
  * 【为什么输入框的值用 limitOf() 算】
@@ -236,7 +312,7 @@ function LimitRow({ def, limits, onSet, onReset }: {
  * LimitsPanel：整个「限制与预算」区，按 limitGroups() 自动生成。
  *
  * 【为什么数据驱动而不是手写几十个 input】
- * 注册表里现在有 40 多项，以后还会加。表单从同一份定义生成，
+ * 注册表里现在有 48 项（含新增的「图片制作」组），以后还会加。表单从同一份定义生成，
  * 新增一项只需在 lib/limits.ts 加一条，界面自动出现，不会漏也不会两边对不上。
  *
  * 【server 级项怎么调】
@@ -389,6 +465,67 @@ export default function SettingsPage() {
     say('已添加一张空白厂商卡，填好地址、模型名与 key 后点保存。');
   }
 
+  /** upsertImage：新增或替换一家「出图厂商」。和 upsert 一样先不清洗，留到保存时洗 */
+  function upsertImage(next: ImageProvider) {
+    setSettings(prev => ({
+      ...prev,
+      imageProviders: [...prev.imageProviders.filter(p => p.id !== next.id), next],
+    }));
+  }
+
+  /** removeImage：删掉一家出图厂商（只改本机 state，点保存才写回 localStorage） */
+  function removeImage(id: string) {
+    setSettings(prev => ({ ...prev, imageProviders: prev.imageProviders.filter(p => p.id !== id) }));
+  }
+
+  /** 最多能加几家出图厂商：来自限制注册表 imageMaxProviders，设置页可调 */
+  function maxImageProviders() {
+    return limitOf(settings.limits, 'imageMaxProviders');
+  }
+
+  /**
+   * addImageProvider(seed)：添加一张出图厂商卡。
+   * seed 可选：从聊天厂商复制配置时把地址 / 模型名 / key 预先填进来。
+   * 和聊天厂商一样用 Date.now().toString(36) 造合法 id（只允许小写字母数字连字符）。
+   */
+  function addImageProvider(seed: Partial<ImageProvider> = {}) {
+    const cap = maxImageProviders();
+    if (settings.imageProviders.length >= cap) {
+      say(`最多 ${cap} 家图片厂商（可在「图片制作」组里调），先删掉不用的再添加。`);
+      return;
+    }
+    const id = `${IMAGE_PREFIX}${Date.now().toString(36)}`;
+    upsertImage({
+      id,
+      label: '新出图厂商',
+      baseURL: DEFAULT_IMAGE_BASE_URL,
+      model: DEFAULT_IMAGE_MODEL,
+      apiKey: '',
+      enabled: true,
+      ...seed,
+    });
+    say(seed.apiKey
+      ? '已从聊天厂商复制配置；请确认模型名是出图模型，再点保存。'
+      : '已添加一张空白出图厂商卡，填好地址、模型名与 key 后点保存。');
+  }
+
+  /**
+   * copyFromChat()：把「第一家已配好 key 的聊天厂商」复制成一家出图厂商。
+   * 为什么要有这个按钮：同一家中转站常常同时提供聊天和出图端点，
+   * 用户不必把地址与 key 再敲一遍；复制后仍可单独改模型名。
+   * 内置厂商的 baseURL 一般是空的（用官方 SDK 自带地址），这时补官方兼容地址。
+   */
+  function copyFromChat() {
+    const source = settings.providers.find(p => p.enabled && Boolean(p.apiKey));
+    if (!source) { say('还没有配好 key 的聊天厂商可复制。'); return; }
+    addImageProvider({
+      label: `${source.label || source.id}（出图）`,
+      baseURL: source.baseURL || DEFAULT_IMAGE_BASE_URL,
+      model: source.model || DEFAULT_IMAGE_MODEL,
+      apiKey: source.apiKey,
+    });
+  }
+
   /** 保存：先按白名单洗一遍再写 localStorage，坏字段当场被丢掉 */
   function save() {
     const cleaned = cleanSettings(settings);
@@ -398,7 +535,9 @@ export default function SettingsPage() {
       // base 传空数组，所以数出来的是「自定义厂商」的可用数；内置覆盖项也已保存，
       // 只是它们走注册表清单，不在这份计数里。文案如实分开说，不凑一个含糊的数字。
       const usable = mergeProviderOptions([], cleaned.providers).filter(m => m.configured);
-      say(`已保存到本机浏览器：${usable.length} 家自定义厂商可用（内置覆盖项也已保存），返回聊天页即生效。`);
+      // 出图厂商单独报数：它走的是另一套清单，不混进上面的自定义厂商数字里。
+      const imageUsable = cleaned.imageProviders.filter(p => p.enabled && Boolean(p.apiKey)).length;
+      say(`已保存到本机浏览器：${usable.length} 家自定义厂商可用（内置覆盖项也已保存），${imageUsable} 家出图厂商可用，返回聊天页即生效。`);
     } catch {
       say('保存失败：浏览器可能禁用了 localStorage。');
     }
@@ -452,9 +591,14 @@ export default function SettingsPage() {
     <main className="mx-auto max-w-3xl p-6">
       <div className="flex items-center justify-between">
         <h1 className="text-xl font-semibold">设置 · 密钥与模型</h1>
-        <Link href="/" className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
-          ← 返回聊天
-        </Link>
+        <div className="flex gap-2">
+          <Link href="/image" className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+            制作图片
+          </Link>
+          <Link href="/" className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+            ← 返回聊天
+          </Link>
+        </div>
       </div>
 
       <p className="mt-3 text-sm leading-relaxed text-zinc-500">
@@ -523,7 +667,41 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* ④ 限制与预算：所有写死的数值上限都在这里调 */}
+      {/* ④ 图片厂商：制作图片专用的另一套清单，和聊天厂商互不干扰 */}
+      <section className="mt-6 rounded border p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-medium">图片厂商 · {settings.imageProviders.length}/{maxImageProviders()}</h2>
+          <div className="flex gap-2">
+            <button type="button" onClick={copyFromChat}
+              className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+              从聊天厂商复制
+            </button>
+            <button type="button" onClick={() => addImageProvider()}
+              className="rounded border px-3 py-1 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">
+              添加图片厂商
+            </button>
+          </div>
+        </div>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          给「制作图片」用：填 OpenAI 兼容端点的地址、出图模型名与 key，服务端会请求它的
+          <code className="mx-1 rounded bg-zinc-100 px-1 dark:bg-zinc-800">/images/generations</code>。
+          和上面的聊天厂商完全分开，不会把聊天 key 发到出图端点；同一家中转站两边都要用时，
+          点「从聊天厂商复制」即可，再检查一遍模型名是不是出图模型。
+          保存后到「制作图片」页就能选到这些厂商。
+        </p>
+        <div className="mt-3 flex flex-col gap-2">
+          {settings.imageProviders.length === 0 ? (
+            <div className="text-sm text-zinc-400">
+              还没有图片厂商。可以点「添加图片厂商」，或先在内置 / 自定义厂商里配好 key 再复制过来。
+            </div>
+          ) : settings.imageProviders.map(item => (
+            <ImageProviderCard key={item.id} item={item}
+              onChange={upsertImage} onRemove={removeImage} />
+          ))}
+        </div>
+      </section>
+
+      {/* ⑤ 限制与预算：所有写死的数值上限都在这里调 */}
       <section className="mt-6 rounded border p-4">
         <h2 className="text-base font-medium">限制与预算 · 最大自由度</h2>
         <p className="mt-1 text-xs leading-relaxed text-zinc-400">
@@ -536,7 +714,7 @@ export default function SettingsPage() {
           onChange={next => setSettings(prev => ({ ...prev, limits: next }))} />
       </section>
 
-      {/* ⑤ 保存 / 导入导出 / 清空 */}
+      {/* ⑥ 保存 / 导入导出 / 清空 */}
       <section className="mt-6 rounded border p-4">
         <h2 className="text-base font-medium">保存到本机</h2>
         <p className="mt-1 text-xs leading-relaxed text-zinc-400">

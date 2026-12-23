@@ -1704,6 +1704,14 @@ export default function Home() {
           </p>
         </details>
 
+        {/* 图片工作台入口：出图是独立的重操作（选尺寸 / 质量 / 张数、可能等几十秒），
+            做成单独页面 /image，不往 Home() 里堆表单状态，主聊天链路一行都不用改。
+            和下面的设置页一样用整页导航，回来时会重新读一次本机设置。 */}
+        <a href="/image"
+          className="mt-1 rounded border px-2 py-1 text-center text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800">
+          制作图片 · 图片工作台
+        </a>
+
         {/* 设置页入口：BYOK 的密钥与厂商配置全在 /settings，做成单独页面，
             不往 Home() 里堆一堆表单状态。整页导航回来时会重新读一次本机设置。 */}
         <a href="/settings"

@@ -24,7 +24,7 @@
 /** 一条请求记录。字段都是数字/短字符串，不含请求正文、不含密钥 */
 export type RequestRecord = {
   at: number;                              // 完成时刻（毫秒时间戳）
-  route: 'chat' | 'roundtable';            // 哪个接口
+  route: 'chat' | 'roundtable' | 'image'; // 哪个接口（image = 制作图片接口）
   model?: string;                          // 实际使用的厂商代号（英文，不是 key）
   outcome: 'ok' | 'error' | 'blocked';     // 成功 / 失败 / 被限流或校验挡下
   durationMs: number;                      // 从请求进来到记一笔的耗时
@@ -42,6 +42,7 @@ export type MetricsSnapshot = {
   blocked: number;
   chat: number;           // 按接口分：普通聊天
   roundtable: number;     // 圆桌
+  image: number;          // 制作图片
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
@@ -68,6 +69,7 @@ function freshState() {
     blocked: 0,
     chat: 0,
     roundtable: 0,
+    image: 0,
     inputTokens: 0,
     outputTokens: 0,
     totalTokens: 0,
@@ -111,8 +113,11 @@ export function recordRequest(record: RequestRecord): void {
   else if (record.outcome === 'error') state.errors += 1;
   else state.blocked += 1;
 
+  // 三个接口分开计数：/api/metrics 里能一眼看出「图片生成花了几次」。
+  // 出图没有 token 用量，所以 usage 留空，不会污染 token 合计。
   if (record.route === 'chat') state.chat += 1;
-  else state.roundtable += 1;
+  else if (record.route === 'roundtable') state.roundtable += 1;
+  else state.image += 1;
 
   if (record.usage) {
     state.inputTokens += record.usage.inputTokens;
