@@ -18,7 +18,9 @@
  *      这里按分组自动生成表单，默认值一字不改，用户想调哪一项就调哪一项。
  *
  * 【密钥存哪、会不会泄露】
- * 全部只存**当前浏览器**的 localStorage（键名 SETTINGS_KEY），不上传、不写服务端文件。
+ * 全部只存**当前浏览器**的 localStorage，不上传、不写服务端文件。
+ * 收发都走 lib/settings-store.ts 的 settingsClient（仿 HTTP 的 get / put / delete）：
+ * 本页不再直接碰 localStorage，将来接云端只换接口层的那一行实现，页面不动。
  * 发消息时，聊天页只会把「本次可能用到的那几家」放进请求体发给自己的服务端，
  * 由 lib/byok.ts 的 byokForRequest() 挑；服务端清洗后直接用，不写日志、不进账本、
  * 不进响应头、不回显、不进导出文件（见 lib/models.ts 的新红线注释）。
@@ -50,7 +52,6 @@ import {
   mergeProviderOptions,
   exportSettings,
   parseSettingsImport,
-  SETTINGS_KEY,
   BUILTIN_IDS,
   MAX_PROVIDERS,
   MIN_CONTEXT_BUDGET,
@@ -67,6 +68,9 @@ import { limitOf, limitGroups, envLines, type LimitOverrides, type LimitKey, typ
 // 图片制作的纯逻辑：厂商形状、默认地址 / 模型名、id 前缀都从这里来，
 // 设置页不自己抄一份常量，与服务端 /api/image 用的是同一份规则。
 import { IMAGE_PREFIX, DEFAULT_IMAGE_BASE_URL, DEFAULT_IMAGE_MODEL, type ImageProvider } from '@/lib/image';
+// 设置的统一「接口层」：本页只认识 get / put 两个异步方法，
+// 不关心背后是 localStorage 还是将来的云端接口。详见 lib/settings-store.ts 文件头。
+import { settingsClient } from '@/lib/settings-store';
 
 /** 内置 6 家在界面上的中文名，和 lib/models.ts 的 MODELS 表一致 */
 const BUILTIN_LABELS: Record<string, string> = {
@@ -115,9 +119,11 @@ function ProviderCard({
   // patch：只改一个字段，其余字段原样保留。展开语法 {...item, ...p} 会造一份新对象，
   // React 靠「对象换了」才能发现变化并重渲染，直接改 item.xxx 是不行的。
   const patch = (p: Partial<ProviderSetting>) => onChange({ ...item, ...p });
-  // 数字输入框的值可能是空串或非法数字，Number('') 是 0，交给纯函数层去夹范围，
-  // 这里只做最简单的转换，不重复写一套校验规则。
-  const num = (v: string) => Number(v);
+  // 数字输入框的值可能是空串或非法数字。Number('') 是 0，
+  // 但对「上下文上限」来说 0 会被纯函数层夹到最小值 2000，而不是回到默认 12000，
+  // 所以空串时给它一个明确的兜底值；输出 token 的 0 本来就是「不覆盖」，兜底 0 即可。
+  // 范围最终仍由 cleanSettings 统一夹，这里只做最简单的转换，不重复写一套校验规则。
+  const num = (v: string, fallback = 0) => (v.trim() === '' ? fallback : Number(v));
 
   return (
     <details className="rounded border px-3 py-2 text-sm">
@@ -163,7 +169,7 @@ function ProviderCard({
           <label className="flex flex-col gap-1 text-xs text-zinc-500">
             上下文上限（字符，{MIN_CONTEXT_BUDGET}~{MAX_CONTEXT_BUDGET}）
             <input type="number" value={item.contextBudget} min={MIN_CONTEXT_BUDGET} max={MAX_CONTEXT_BUDGET}
-              onChange={e => patch({ contextBudget: num(e.target.value) })}
+              onChange={e => patch({ contextBudget: num(e.target.value, DEFAULT_CONTEXT_BUDGET) })}
               className="w-40 rounded border px-2 py-1 text-sm" />
           </label>
           <label className="flex flex-col gap-1 text-xs text-zinc-500">
@@ -268,16 +274,21 @@ function ImageProviderCard({ item, onChange, onRemove }: {
 }
 
 /**
- * LimitRow：一条限制的数字输入框（纯展示，自己不存状态）。
+ * LimitRow：一条限制的数字输入框。
  *
- * 【为什么输入框的值用 limitOf() 算】
+ * 【为什么显示值仍用 limitOf() 算】
  * limits 里只存「和默认值不同」的项。界面要显示的是「这次真正生效的数」，
  * 没改过就显示默认值，所以统一走 limitOf(limits, key)，不直接读 limits[key]。
  *
- * 【为什么不在这里夹范围】
- * 用户可能正在把 1000 改成 20000，中间会经过 1、2、20 这些瞬间的值；
- * 每敲一个字就夹一次会让输入框很难用。范围统一在保存时的 cleanLimits()
- * 和服务端的 limitOf() 两处再夹，界面这里只负责「先把字收下」。
+ * 【为什么要有「本地草稿」draft —— 修掉「数字填了就弹回」】
+ * 以前输入框的 value 直接绑这个 limitOf 结果：每敲一个字，父级 limits 变了，
+ * limitOf 又把值夹回允许区间并写回输入框。想输 20000 先敲的 "2" 会立刻变成 min，
+ * 想清空重输时空串会立刻跳回默认值 —— 看起来就是「改不动 / 存不进去」。
+ * 现在输入框只绑自己这份字符串草稿，允许空串与中间态；
+ * 失焦（onBlur）时才规范成夹范围后的显示值，保存时再由 cleanSettings 最终清洗。
+ *
+ * editingRef 记「用户此刻是否正盯着这个框」：正在输入时不让外部值覆盖草稿，
+ * 避免「恢复默认 / 本组恢复默认 / 导入设置 / 保存回填」与敲字互相打架。
  */
 function LimitRow({ def, limits, onSet, onReset }: {
   def: LimitDef;
@@ -287,12 +298,25 @@ function LimitRow({ def, limits, onSet, onReset }: {
 }) {
   const value = limitOf(limits, def.key);
   const changed = value !== def.fallback;
+  const [draft, setDraft] = useState(String(value));
+  const editingRef = useRef(false);
+  // 外部值变化时同步草稿；和项目其它恢复类副作用一样放进 queueMicrotask，符合 ESLint 规则。
+  useEffect(() => {
+    queueMicrotask(() => {
+      if (!editingRef.current) setDraft(String(value));
+    });
+  }, [value]);
   return (
     <div className="flex flex-wrap items-start gap-x-3 gap-y-1 border-b py-2 last:border-b-0">
       <label className="flex w-64 flex-col gap-1 text-xs text-zinc-500">
         {def.label}（{def.unit}）
-        <input type="number" value={value} min={def.min} max={def.max}
-          onChange={e => onSet(def.key, e.target.value)}
+        <input type="number" value={draft} min={def.min} max={def.max}
+          onFocus={() => { editingRef.current = true; }}
+          onChange={e => { setDraft(e.target.value); onSet(def.key, e.target.value); }}
+          onBlur={() => {
+            editingRef.current = false;
+            setDraft(String(limitOf(limits, def.key)));
+          }}
           className="w-40 rounded border px-2 py-1 text-sm" />
       </label>
       <div className="mt-4 flex-1 text-xs leading-relaxed text-zinc-400">
@@ -401,6 +425,9 @@ export default function SettingsPage() {
   const [settings, setSettings] = useState<UserSettings>(() => cleanSettings(null));
   // 一句中文提示，存/导入/清空后告诉用户结果，3 秒后自动消失
   const [hint, setHint] = useState('');
+  // 是否正在保存：接口层是异步的（将来可能是真的网络请求），
+  // 按钮据此变灰并显示「保存中…」，避免连点或让人以为点了没反应。
+  const [saving, setSaving] = useState(false);
   // 导出时是否包含明文密钥：默认 false（脱敏导出更安全）
   const [withKeys, setWithKeys] = useState(false);
   // 隐藏的文件选择框，由「导入设置」按钮触发
@@ -412,17 +439,14 @@ export default function SettingsPage() {
     window.setTimeout(() => setHint(''), 3000);
   }
 
-  /** 副作用 ①：页面显示后读一次本机设置，仍走 cleanSettings 全流程清洗 */
+  /** 副作用 ①：页面显示后，走接口层取一次设置（get ≈ HTTP GET） */
   useEffect(() => {
-    // 整段包进 queueMicrotask：ESLint 禁止在 effect 同步体里 setState，
-    // 放到微任务回调里符合规则，同时也是「页面显示后立刻读取」。
-    queueMicrotask(() => {
-      try {
-        const raw = localStorage.getItem(SETTINGS_KEY);
-        setSettings(cleanSettings(raw ? JSON.parse(raw) : null));
-      } catch {
-        setSettings(cleanSettings(null));
-      }
+    // settingsClient.get() 是异步的，结果在 .then 回调里才拿到。
+    // 把 setState 放进回调，天然符合 ESLint「不许在 effect 同步体里 setState」的规则；
+    // 也是「显示后立刻读」，且将来换成真正的网络请求时这里一行都不用改。
+    void settingsClient.get().then(res => {
+      setSettings(res.settings);   // 失败时接口层也会给一份干净的空设置
+      if (!res.ok) say(res.error || '读取设置失败，已显示空设置。');
     });
   }, []);
 
@@ -526,20 +550,29 @@ export default function SettingsPage() {
     });
   }
 
-  /** 保存：先按白名单洗一遍再写 localStorage，坏字段当场被丢掉 */
-  function save() {
-    const cleaned = cleanSettings(settings);
+  /**
+   * save()：走接口层的 put（≈ HTTP PUT 整份覆盖）。
+   * 清洗、信封、错误翻译都在 lib/settings-store.ts 里做，本页只负责
+   * ① 显示「保存中」② 按返回的 ok / status 给一句中文结果 ③ 把清洗后的值回填界面。
+   * 这样将来接云端时，按钮行为、提示文案、界面回填全部不用改。
+   */
+  async function save() {
+    if (saving) return;          // 连点两下只发一次
+    setSaving(true);
     try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(cleaned));
-      setSettings(cleaned);   // 让界面显示「清洗后真正存下」的样子
+      const res = await settingsClient.put(settings);
+      if (!res.ok) { say(res.error || `保存失败（${res.status}）。`); return; }
+      setSettings(res.settings);   // 让界面显示「清洗后真正存下」的样子
       // base 传空数组，所以数出来的是「自定义厂商」的可用数；内置覆盖项也已保存，
       // 只是它们走注册表清单，不在这份计数里。文案如实分开说，不凑一个含糊的数字。
-      const usable = mergeProviderOptions([], cleaned.providers).filter(m => m.configured);
+      const usable = mergeProviderOptions([], res.settings.providers).filter(m => m.configured);
       // 出图厂商单独报数：它走的是另一套清单，不混进上面的自定义厂商数字里。
-      const imageUsable = cleaned.imageProviders.filter(p => p.enabled && Boolean(p.apiKey)).length;
-      say(`已保存到本机浏览器：${usable.length} 家自定义厂商可用（内置覆盖项也已保存），${imageUsable} 家出图厂商可用，返回聊天页即生效。`);
-    } catch {
-      say('保存失败：浏览器可能禁用了 localStorage。');
+      const imageUsable = res.settings.imageProviders.filter(p => p.enabled && Boolean(p.apiKey)).length;
+      // source 由接口层给：现在是 local，将来接云端会自动说「云端」，不用改这里。
+      const where = res.source === 'cloud' ? '云端' : '本机浏览器';
+      say(`已保存到${where}：${usable.length} 家自定义厂商可用（内置覆盖项也已保存），${imageUsable} 家出图厂商可用，返回聊天页即生效。`);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -724,8 +757,10 @@ export default function SettingsPage() {
           聊天页的「预算预演」与服务端真实裁剪会用同一份值。
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2">
-          <button type="button" onClick={save}
-            className="rounded border px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">保存设置</button>
+          <button type="button" onClick={() => { void save(); }} disabled={saving}
+            className="rounded border px-4 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50">
+            {saving ? '保存中…' : '保存设置'}
+          </button>
           <button type="button" onClick={() => fileRef.current?.click()}
             className="rounded border px-3 py-2 text-sm hover:bg-zinc-50 dark:hover:bg-zinc-800">导入设置</button>
           <button type="button" onClick={exportFile}

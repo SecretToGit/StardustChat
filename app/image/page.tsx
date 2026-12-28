@@ -34,7 +34,10 @@
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
 import Link from 'next/link';
 // BYOK：读设置、清洗设置、生成「只带这一家图片厂商」的最小请求体。
-import { cleanSettings, imageForRequest, SETTINGS_KEY, type UserSettings } from '@/lib/byok';
+import { cleanSettings, imageForRequest, type UserSettings } from '@/lib/byok';
+// 设置的统一接口层：本页和设置页、聊天页共用同一个 settingsClient，
+// 不直接碰 localStorage。详见 lib/settings-store.ts 的文件头说明。
+import { settingsClient } from '@/lib/settings-store';
 // 限制注册表：提示词字数、张数、超时、历史条数都从用户设置里现取。
 import { limitOf } from '@/lib/limits';
 // 图片纯逻辑：白名单、历史清洗、展示用的 src 计算全在这一份里。
@@ -90,18 +93,11 @@ export default function ImagePage() {
   const activeId = providerId || usable[0]?.id || '';
   const tooLong = prompt.length > maxPromptChars;
 
-  /** 副作用 ①：页面显示后读一次本机设置，仍走 cleanSettings 全流程清洗 */
+  /** 副作用 ①：页面显示后走接口层取一次设置（get ≈ HTTP GET） */
   useEffect(() => {
-    // 整段放进 queueMicrotask：ESLint 不允许在 effect 同步体里直接 setState，
-    // 放到微任务里既是「显示后立刻读」，也符合规则。
-    queueMicrotask(() => {
-      try {
-        const raw = localStorage.getItem(SETTINGS_KEY);
-        setSettings(cleanSettings(raw ? JSON.parse(raw) : null));
-      } catch {
-        setSettings(cleanSettings(null));
-      }
-    });
+    // 结果在 .then 回调里才回来，天然符合 ESLint「不许在 effect 同步体里 setState」。
+    // 接口层保证 res.settings 已经洗过，失败时给空设置，页面不会白屏。
+    void settingsClient.get().then(res => setSettings(res.settings));
   }, []);
 
   /** 副作用 ②：设置读好后读本机出图历史，按限制值清洗并限量 */

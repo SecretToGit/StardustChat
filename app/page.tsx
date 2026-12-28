@@ -122,13 +122,17 @@ import {
 // 「发送前一眼」：不展开的一行总览，纯展示组件，零状态、零请求。
 // 放在上下文预算明细上方：先扫一眼关键数字，想看丢弃了哪几条再点开明细。
 import { SendGlance } from '@/components/send-glance';
-// BYOK（用户自带密钥）的纯逻辑层：读本机设置、合并厂商清单、生成最小请求体、算上下文预算。
-// 它是零依赖纯函数，浏览器 import 安全；本页只负责「读 localStorage + 把配置放进请求体」，
-// 清洗规则与服务端 /api/* 用的是同一份，不会出现前后端口径不一致。
+// BYOK（用户自带密钥）的纯逻辑层：合并厂商清单、生成最小请求体、算上下文预算。
+// 它是零依赖纯函数，浏览器 import 安全；清洗规则与服务端 /api/* 用的是同一份，
+// 不会出现前后端口径不一致。
 import {
   cleanSettings, mergeProviderOptions, byokForRequest, budgetOfSettings,
-  SETTINGS_KEY, type UserSettings,
+  type UserSettings,
 } from '@/lib/byok';
+// 设置的统一接口层：本页不再直接 getItem('stardust-chat:settings')，
+// 而是 await settingsClient.get()；将来接云端只换接口层的实现。
+// settingsStorageKey() 只用于比对 storage 事件的键名。
+import { settingsClient, settingsStorageKey } from '@/lib/settings-store';
 // 限制注册表：前端那些写死的数（输入字数、草稿长度、锚点条数、圆桌家数……）
 // 统一改成 limitOf(settings.limits, '...') 现取，没改过就得到注册表里的默认值。
 import { limitOf } from '@/lib/limits';
@@ -612,18 +616,17 @@ function downloadText(filename: string, content: string, mime: string) {
 }
 
 /**
- * readSettings()：读设置页存在本机 localStorage 的那份配置，并当场按白名单清洗。
+ * loadSettings()：通过统一接口层取设置（get ≈ HTTP GET）。
  * 只在副作用 / 事件回调里调用（不出现在渲染期，符合 react-hooks/purity）。
- * 读不到、格式坏了都回一份空设置，绝不抛异常、绝不让页面白屏。
- * 它是纯前端动作：不新增任何网络请求，也不会把密钥发到别处。
+ * 它是**异步**的：现在背后是本机 localStorage，将来接云端可能是真实网络请求，
+ * 调用方一律 `await` / `.then()`，写法不用改。
+ * 接口层保证 SettingsResult.settings 永远是一份洗过的合法设置，
+ * 读不到、格式坏了都给空设置，绝不抛异常、绝不让页面白屏。
+ * 当前仍是纯前端动作：不新增任何网络请求，也不会把密钥发到别处。
  */
-function readSettings(): UserSettings {
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    return cleanSettings(raw ? JSON.parse(raw) : null);
-  } catch {
-    return cleanSettings(null);
-  }
+async function loadSettings(): Promise<UserSettings> {
+  const res = await settingsClient.get();
+  return res.settings;
 }
 
 /**
@@ -724,40 +727,51 @@ export default function Home() {
    * 不用手动刷新。只在「设置真的被改动」时触发，不会增加常规请求。
    */
   useEffect(() => {
-    const local = readSettings();
-    // 和项目里其它恢复类副作用一样，把 setState 包进 queueMicrotask：
-    // ESLint 禁止在 effect 同步体里 setState（会造成级联渲染），
-    // 放到微任务回调里既符合规则，也仍然是「挂载后立刻」发生。
-    queueMicrotask(() => setSettings(local));
-    // 合并逻辑只写一遍，首屏和 storage 事件共用，避免两边规则漂移。
-    const mergeList = (list: ModelOption[]) =>
-      mergeProviderOptions(list, local.providers).filter(m => m.configured);
+    // 接口层是异步的：设置要等 get() 回来才能拿去合并厂商清单，
+    // 所以把原来 effect 顶层那段整体挪进 .then 回调；行为不变，只是延后一拍。
+    // cancelled 是卸载标记：组件已经被销毁时，迟到的结果不要再 setState。
+    let cancelled = false;
+    void loadSettings().then(local => {
+      if (cancelled) return;
+      // 和项目里其它恢复类副作用一样，把 setState 包进 queueMicrotask：
+      // ESLint 禁止在 effect 同步体里 setState（会造成级联渲染），
+      // 放到微任务回调里既符合规则，也仍然是「挂载后立刻」发生。
+      queueMicrotask(() => setSettings(local));
+      // 合并逻辑只写一遍，首屏和 storage 事件共用，避免两边规则漂移。
+      const mergeList = (list: ModelOption[]) =>
+        mergeProviderOptions(list, local.providers).filter(m => m.configured);
 
-    fetch('/api/models')
-      .then(r => r.json())
-      .then((list: ModelOption[]) => {
-        const usable = mergeList(list);
-        setOptions(usable);
-        if (usable.length > 0) setSelected(usable[0].id); // 默认选中第一个
-        // 圆桌默认勾选前两家：一打开开关就能用，不用先手动点两下。
-        // 不足两家时是空数组，界面会提示「至少需要 2 家」并禁用发送。
-        setRtModels(usable.slice(0, 2).map(m => m.id));
-      })
-      .catch(() => setOptions(mergeList([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }])));
-
-    const onStorage = (e: StorageEvent) => {
-      if (e.key !== SETTINGS_KEY) return;
-      const fresh = readSettings();
-      setSettings(fresh);
       fetch('/api/models')
         .then(r => r.json())
         .then((list: ModelOption[]) => {
-          setOptions(mergeProviderOptions(list, fresh.providers).filter(m => m.configured));
+          const usable = mergeList(list);
+          setOptions(usable);
+          if (usable.length > 0) setSelected(usable[0].id); // 默认选中第一个
+          // 圆桌默认勾选前两家：一打开开关就能用，不用先手动点两下。
+          // 不足两家时是空数组，界面会提示「至少需要 2 家」并禁用发送。
+          setRtModels(usable.slice(0, 2).map(m => m.id));
         })
-        .catch(() => { /* 接口暂不可用就先保留现有清单 */ });
+        .catch(() => setOptions(mergeList([{ id: 'deepseek', label: 'DeepSeek（默认）', configured: true }])));
+    });
+
+    const onStorage = (e: StorageEvent) => {
+      // 键名从接口层取，避免页面自己抄一遍 'stardust-chat:settings'
+      if (e.key !== settingsStorageKey()) return;
+      void loadSettings().then(fresh => {
+        setSettings(fresh);
+        fetch('/api/models')
+          .then(r => r.json())
+          .then((list: ModelOption[]) => {
+            setOptions(mergeProviderOptions(list, fresh.providers).filter(m => m.configured));
+          })
+          .catch(() => { /* 接口暂不可用就先保留现有清单 */ });
+      });
     };
     window.addEventListener('storage', onStorage);
-    return () => window.removeEventListener('storage', onStorage);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('storage', onStorage);
+    };
   }, []);
 
   /**
@@ -906,10 +920,11 @@ export default function Home() {
   useEffect(() => {
     if (restoredRef.current) return;
     restoredRef.current = true;
-    queueMicrotask(() => {
-      // 恢复阶段发生在 effect 里（依赖数组为空），拿不到组件里那组派生值，
-      // 所以就地再读一次本机设置，用同一份 limitOf 取上限，口径与界面一致。
-      const savedLimits = readSettings().limits;
+    // 恢复阶段发生在 effect 里（依赖数组为空），拿不到组件里那组派生值，
+    // 所以就地通过接口层再读一次设置，用同一份 limitOf 取上限，口径与界面一致。
+    // .then 本身是异步回调，天然符合 ESLint 的 set-state-in-effect 规则。
+    void loadSettings().then(saved => {
+      const savedLimits = saved.limits;
       // 事件时间线单独 try：它只是排障记录，坏数据绝不能拖垮会话/消息的恢复。
       // cleanTimeline 会白名单清洗、按时间排序、截最近「设置页定的」条数。
       try {
