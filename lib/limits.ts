@@ -52,6 +52,10 @@ export const LIMIT_KEYS = [
   'researchToolCallBudget',
   'chatMaxSteps',
   'researchMaxSteps',
+  // 流中失败自动重试（前端行为，三个数都由这里登记，默认值见 lib/retry.ts）
+  'autoRetryMax',
+  'autoRetryDelayMs',
+  'autoRetryMaxDelayMs',
   // 多模型圆桌
   'roundtableOutputTokens',
   'roundtableMaxModels',
@@ -198,6 +202,21 @@ export const LIMIT_DEFS: readonly LimitDef[] = [
     key: 'researchMaxSteps', label: '深度模式最多几步', group: GROUP_CHAT,
     fallback: 8, min: 1, max: 50, unit: '步', scope: 'request', envName: '',
     note: '多轮搜索与抓取需要更多轮模型调用。',
+  },
+  {
+    key: 'autoRetryMax', label: '流中失败自动重试次数', group: GROUP_CHAT,
+    fallback: 1, min: 0, max: 3, unit: '次', scope: 'client', envName: '',
+    note: '流已经开始后遇到 429 / 超时 / 网络断开，前端自动重发整条回答的最大次数；0 = 关闭，只保留手动「重试」按钮。配置类错误与主动停止都不会触发。',
+  },
+  {
+    key: 'autoRetryDelayMs', label: '首次自动重试等待', group: GROUP_CHAT,
+    fallback: 1_200, min: 0, max: 10_000, unit: '毫秒', scope: 'client', envName: '',
+    note: '第一次重发前先等一会儿，给厂商限流窗口留恢复时间；之后按 2 倍递增，由下面的封顶值收住。',
+  },
+  {
+    key: 'autoRetryMaxDelayMs', label: '自动重试等待封顶', group: GROUP_CHAT,
+    fallback: 6_000, min: 0, max: 60_000, unit: '毫秒', scope: 'client', envName: '',
+    note: '指数退避的上限，防止次数调大后越等越久。设成 0 表示不等待立刻重发。',
   },
 
   // ── 多模型圆桌 ────────────────────────────────────────────

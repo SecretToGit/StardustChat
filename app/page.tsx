@@ -146,6 +146,12 @@ import { settingsClient, settingsStorageKey } from '@/lib/settings-store';
 // 限制注册表：前端那些写死的数（输入字数、草稿长度、锚点条数、圆桌家数……）
 // 统一改成 limitOf(settings.limits, '...') 现取，没改过就得到注册表里的默认值。
 import { limitOf } from '@/lib/limits';
+// 「流已开始后失败」的自动重试决策：哪些错误值得重发、等多少毫秒、还能重试几次，
+// 全部是零依赖纯函数（见 lib/retry.ts），页面只负责接线与显示一句中文状态。
+import {
+  isRetryableError, canAutoRetry, retryDelayMs, retryHint, retryExhaustedHint,
+  type RetryPolicy,
+} from '@/lib/retry';
 
 
 // ── 类型定义：只是给编辑器看的「形状说明」，运行不存在 ──────
@@ -672,6 +678,11 @@ export default function Home() {
   const maxRounds = limitOf(lim, 'roundtableMaxRounds');
   const convergenceItems = limitOf(lim, 'convergenceItems');
   const convergenceClaimChars = limitOf(lim, 'convergenceClaimChars');
+  // 自动重试策略：三个数都从同一张注册表取，设置页调过就立刻生效。
+  // 故意不建 useMemo 对象，下面的 effect 依赖这三个标量即可，避免对象每次渲染换身份。
+  const autoRetryMax = limitOf(lim, 'autoRetryMax');
+  const autoRetryDelayMs = limitOf(lim, 'autoRetryDelayMs');
+  const autoRetryMaxDelayMs = limitOf(lim, 'autoRetryMaxDelayMs');
   const importLimits = {
     messages: limitOf(lim, 'maxImportMessages'),
     textChars: limitOf(lim, 'maxImportTextChars'),
@@ -706,6 +717,9 @@ export default function Home() {
   // 安静模式快捷开关的失败提示：成功不需要提示（界面自己会变），
   // 失败才说一句中文，并且 3 秒后消失，不常驻占地方。
   const [quietHint, setQuietHint] = useState('');
+  // 自动重试的状态提示：「正在自动重试（第 1/1 次…）」或「已自动重试 1 次仍失败」。
+  // 单独一个 state，不去改 useChat 的 error 对象，也不动 errorText() 那层兜底翻译。
+  const [autoRetryHint, setAutoRetryHint] = useState('');
   // 上一次请求从响应头读回来的统计（限流剩余、RAG 命中、裁剪条数……）。
   // 只在「发送前一眼」和事件时间线里展示，不参与发送逻辑，也不写进请求体。
   // null = 这次打开页面还没发过请求，界面要显示「上次：—」而不是编个 0。
@@ -726,6 +740,17 @@ export default function Home() {
   // transport 由 useMemo([]) 只创建一次，闭包里拿不到后来变化的 maxEvents。
   // 用一个 ref 把「当前生效的事件上限」递进去，改设置后下一次响应就按新值截断。
   const eventMaxRef = useRef(20);
+  // 自动重试的三个 ref：
+  //   autoRetryRef  这一轮「已经自动重发过几次」，从 0 开始；发新消息 / 手动重试时清零。
+  //                 必须用 ref 而不是 state：改它不应触发重新渲染，也不该让 effect 自己触发自己。
+  //   retryTimerRef 延时重发的计时器 id，组件卸载或错误被清掉时要取消，避免「页面都走了还在发请求」。
+  //   retryFnRef    指向最新的 retry(false)。effect 依赖数组里放函数会被每次渲染换新身份而反复跑，
+  //                 用 ref 存回调是项目里 eventMaxRef 那套同样的办法。
+  const autoRetryRef = useRef(0);
+  // 用 number 而不是 ReturnType<typeof setTimeout>：浏览器里 window.setTimeout 返回 number，
+  // 而 Node 的 @types/node 把它推成 Timeout 对象，两者混用会编译报错。
+  const retryTimerRef = useRef<number | null>(null);
+  const retryFnRef = useRef<() => void>(() => {});
 
   // 设置页保存后（或本页读到设置后）把新上限同步给 ref；只写 ref、不 setState。
   useEffect(() => { eventMaxRef.current = maxEvents; }, [maxEvents]);
@@ -1156,6 +1181,13 @@ export default function Home() {
     // 圆桌开关打开但不足 2 家时，界面已禁用发送，这里再挡一次（回车提交绕不过去）
     if (roundtableOn && rtModels.length < 2) return;
     clearError();   // 清掉上一轮残留的错误，否则旧提示会一直挂在界面上
+    // 用户发了新的一轮，自动重试次数从头算；顺手取消上一轮还没执行的延时重发，
+    // 否则「上次失败的自动重试」会在新回答进行到一半时突然插进来再发一条。
+    autoRetryRef.current = 0;
+    if (retryTimerRef.current !== null) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     startedAtRef.current = performance.now();
     setTtft(null);
     // body 里的字段会原样进 POST /api/chat 的请求体。
@@ -1197,14 +1229,29 @@ export default function Home() {
   }
 
   /**
-   * retry()：点「重试」时触发。
+   * retry(fromAuto)：重新发上一轮。
    * regenerate() 会丢掉最后一条助手消息（如果失败时压根没生成出助手消息，
    * 就保留最后一条用户消息），带当前选中的厂商 / 角色 / 模式重新请求一次。
    * 必须传 { body: { model, preset, mode } } —— 不传 model 的话服务端收到的是
    * undefined，会被 resolveModel 判成「未知厂商」。
+   *
+   * 【fromAuto 是干什么的】
+   * false（默认）= 用户点红色卡片里的「重试」按钮，属于「新的一轮」，
+   *   所以把 autoRetryRef 清零、并取消还没执行的自动重发计时器。
+   * true = 下面的自动重试 effect 调的，此时**不能清零**，否则次数永远用不尽、
+   *   429 会被无限重发。两种入口共用同一段重发代码，避免规则漂移。
+   * 注意 JSX 里要写 onClick={() => retry()}，不能直接 onClick={retry}：
+   * 后者会把鼠标事件当成 fromAuto 传进来（真值），被误判成自动重试。
    */
-  function retry() {
+  function retry(fromAuto = false) {
     if (busy) return;
+    if (!fromAuto) {
+      autoRetryRef.current = 0;
+      if (retryTimerRef.current !== null) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    }
     clearError();
     startedAtRef.current = performance.now();
     setTtft(null);
@@ -1226,6 +1273,70 @@ export default function Home() {
       ...rtBody,
     } });
   }
+
+  /**
+   * 副作用：把「最新版的 retry(false)」存进 ref。
+   * 不写依赖数组 = 每次渲染后都同步一次；只写 ref、不 setState，不会引起额外渲染。
+   * 目的和 eventMaxRef 一样：让下面那个依赖数组很干净的 effect
+   * 始终调到最新的 selected / preset / settings，而不用把整个 retry 函数列进依赖。
+   */
+  useEffect(() => {
+    retryFnRef.current = () => retry(false);
+  });
+
+  /**
+   * 副作用：流已经开始后出错时，按设置自动重发整条流。
+   *
+   * 【为什么补这个】lib/fallback.ts 只能处理「开始流之前」的错误；
+   * SSE 200 发出去之后服务端不能改状态码，只能在 onError 里给一句中文。
+   * 以前要用户自己点「重试」，现在瞬时故障（429 / 超时 / 网络断开）
+   * 由前端延时后 regenerate() 自动重发，补上 README 里那条「尚未实现」。
+   *
+   * 【三道防线，绝不无限重试】
+   *   ① isRetryableError() 只放行瞬时错误，key 没配 / JSON 非法 / 未知厂商一律不重试；
+   *   ② canAutoRetry() 用设置页的 autoRetryMax 卡次数（默认 1，可设 0 关闭）；
+   *   ③ 延时由 retryDelayMs() 指数退避、autoRetryMaxDelayMs 封顶。
+   * 用户主动点「停止」时 AI SDK 不设置 error，所以不会误触发（v0 已实测）。
+   *
+   * 【为什么先占名额再排队】autoRetryRef.current 在调度计时器之前就 +1，
+   * 这样即使 error 对象因别的原因又变了一次、effect 重跑，也不会重复排队。
+   * cleanup 里清计时器：错误被清掉 / 组件卸载时，不要留下一个迟到的请求。
+   */
+  useEffect(() => {
+    // error 为空（成功、手动清错、切会话）：只清提示，不做别的事。
+    // setState 包进 queueMicrotask 是项目统一的 lint 写法（不在 effect 同步体里 setState）。
+    if (!error) {
+      queueMicrotask(() => setAutoRetryHint(''));
+      return;
+    }
+    const policy: RetryPolicy = {
+      max: autoRetryMax,
+      delayMs: autoRetryDelayMs,
+      maxDelayMs: autoRetryMaxDelayMs,
+    };
+    const message = errorText(error);
+    const retryable = isRetryableError(message);
+    if (!retryable || !canAutoRetry(autoRetryRef.current, policy)) {
+      // 只有「本来可重试、但次数用尽」才提示一句，别在配置错误旁边说已重试。
+      queueMicrotask(() => setAutoRetryHint(
+        retryable && policy.max > 0 ? retryExhaustedHint(policy) : '',
+      ));
+      return;
+    }
+    const next = autoRetryRef.current + 1;
+    autoRetryRef.current = next;
+    queueMicrotask(() => setAutoRetryHint(retryHint(next, policy)));
+    const timer = window.setTimeout(() => {
+      retryTimerRef.current = null;
+      retryFnRef.current();   // clearError + regenerate，会再触发本 effect 重新判断
+    }, retryDelayMs(next - 1, policy));
+    retryTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (retryTimerRef.current === timer) retryTimerRef.current = null;
+    };
+  }, [error, autoRetryMax, autoRetryDelayMs, autoRetryMaxDelayMs]);
+
   /**
    * copyMessage(message)：把一条助手消息的纯文本复制到剪贴板。
    *
@@ -1993,9 +2104,11 @@ export default function Home() {
                   {/* 重新生成：只画在最后一条助手消息上。
                       因为 regenerate() 只会重发「最后一轮」—— 如果每条都放这个按钮，
                       用户点中间那条却重发了最后一条，会以为是 bug。
-                      它调用的 retry() 里已经把 preset / mode 带上了，所以重试不会丢角色和模式。 */}
+                      它调用的 retry() 里已经把 preset / mode 带上了，所以重试不会丢角色和模式。
+                      写成 onClick={() => retry()} 而不是 onClick={retry}：retry 现在有一个
+                      fromAuto 参数，直接传函数会把鼠标事件当成它，被误判成「自动重试」。 */}
                   {i === messages.length - 1 && (
-                    <button type="button" onClick={retry} disabled={busy}
+                    <button type="button" onClick={() => retry()} disabled={busy}
                       className="hover:text-zinc-600 dark:hover:text-zinc-200 disabled:opacity-40">
                       重新生成
                     </button>
@@ -2056,8 +2169,14 @@ export default function Home() {
           {error && (
             <div role="alert" className="rounded border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950 dark:text-red-300">
               <p className="whitespace-pre-wrap">{errorText(error)}</p>
+              {/* 自动重试状态：只有真的在自动重发 / 次数用尽时才出现，
+                  配置错误旁边不显示。它是普通提示，不属于「分析卡」，安静模式下也保留，
+                  因为出错时必须让用户知道系统正在做什么。 */}
+              {autoRetryHint && (
+                <p role="status" className="mt-1 text-xs opacity-80">{autoRetryHint}</p>
+              )}
               <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button type="button" onClick={retry} disabled={busy}
+                <button type="button" onClick={() => retry()} disabled={busy}
                   className="rounded border border-red-400 px-2 py-1 text-xs disabled:opacity-40">重试</button>
                 {options.length > 1 && (
                   <span className="text-xs opacity-70">
