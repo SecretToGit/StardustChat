@@ -34,6 +34,13 @@
  *      不缓存到模块级变量，用完即弃（只在本次 POST 的局部变量里存在）。
  * 环境变量仍然保留作兜底：没带 byok 的老请求、以及开发者本机预置的 key 照常工作。
  *
+ * 【将来接后端时（用户已明确：后面要是有后端，密钥也要上传）】
+ * 当前设置只落本机，走 lib/settings-store.ts 的本地实现。将来把那个文件底部的
+ * settingsClient 换成 HTTP 实现后，整份设置（含 key）会随版本信封上传到自己的后端。
+ * 那一刻上面「服务端绝不写日志 / 用完即弃」的红线要扩展成云端版：
+ * 必须补鉴权、HTTPS 传输、服务端加密存储与不落日志，且仍禁止回显与进导出文件。
+ * 这条只是提前写明的约定，当前没有启用任何上传。
+ *
  * 【零基础提示】
  * 下面大量出现的 `raw: unknown` 意思是「来源不可信、什么类型都有可能」，
  * 所以每个函数第一步都是先判类型，再取值 —— 这就是「白名单清洗」。
@@ -120,6 +127,9 @@ export type ProviderSetting = {
  * 它不含任何密钥，所以脱敏导出时照样保留。
  * imageProviders 是「制作图片」专用的另一套厂商清单（image- 前缀），
  * 和上面聊天用的 providers 完全分开，见 lib/image.ts 的说明。
+ * quietMode 是「安静模式」界面偏好：true 时聊天页收起全部分析卡与统计徽章。
+ * 它属于「界面偏好」而不是密钥或请求参数，所以**不进 ByokPayload / 请求体**，
+ * 只随设置一起存本机（将来接云端时也随信封走），符合「仿接口形式」的分层。
  */
 export type UserSettings = {
   providers: ProviderSetting[];
@@ -129,9 +139,12 @@ export type UserSettings = {
   limits: LimitOverrides;
   /** 出图厂商清单；老版本设置文件没有这个字段，cleanSettings 会补成空数组 */
   imageProviders: ImageProvider[];
+  /** 安静模式开关；老版本设置文件没有这个字段，cleanSettings 会补成 false（默认展开） */
+  quietMode: boolean;
 };
 
-/** ByokPayload：随一次 POST 请求带过去的最小配置。形状与 UserSettings 一致 */
+/** ByokPayload：随一次 POST 请求带过去的最小配置。
+ *  刻意比 UserSettings 少一个 quietMode：界面偏好不该占请求体的字节。 */
 export type ByokPayload = {
   providers: ProviderSetting[];
   tavilyApiKey: string;
@@ -265,6 +278,9 @@ export function cleanSettings(raw: unknown): UserSettings {
     // 老设置文件里没有 imageProviders：cleanImageProviders(undefined) 返回空数组，
     // 所以导入旧文件不会报错、也不会凭空造出厂商。
     imageProviders: cleanImageProviders(o.imageProviders, MAX_IMAGE_PROVIDERS),
+    // 安静模式只认布尔 true：其它任何值（undefined / 'true' / 1）都当 false。
+    // 这样手改 localStorage 也塞不进奇怪类型，老设置文件导入后默认「不安静」。
+    quietMode: o.quietMode === true,
   };
 }
 
@@ -447,6 +463,8 @@ export function exportSettings(settings: UserSettings, withKeys: boolean, now = 
         limits: settings.limits,   // 限制值不是密钥，脱敏导出照样带走
         // 出图厂商的 key 也必须一起抹掉：地址 / 模型名 / 显示名属于「骨架」，可以分享
         imageProviders: settings.imageProviders.map(p => ({ ...p, apiKey: '' })),
+        // 安静模式不是密钥，脱敏导出照样带上：别人导入后界面偏好也一致
+        quietMode: settings.quietMode,
       };
   return JSON.stringify({
     app: 'StardustChat',

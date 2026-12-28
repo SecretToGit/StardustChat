@@ -10,18 +10,22 @@
  *   ② 版本信封：写进去是 { version, data }，读回来仍是合法设置；
  *   ③ 老版本「裸设置」、坏 JSON、空值都能兼容，绝不抛异常；
  *   ④ 清洗仍走 cleanSettings：越界限制被夹、坏字段被丢、密钥不外泄；
- *   ⑤ 将来接云端的替换点：HTTP 实现的 GET / PUT / DELETE 形状正确、失败有中文提示。
+ *   ⑤ 将来接云端的替换点：HTTP 实现的 GET / PUT / DELETE 形状正确、失败有中文提示；
+ *   ⑥ 安静模式偏好的清洗与导出、上传信封的 keyPolicy / 时间戳、可审计的 keyPresence。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   SETTINGS_ENVELOPE_VERSION,
   encodeSettings, decodeSettings, decodeSettingsObject,
+  buildUploadEnvelope, keyPresence,
   createLocalSettingsClient, createHttpSettingsClient,
   settingsStorageKey, settingsClient,
   type StorageLike,
 } from '../lib/settings-store.ts';
-import { cleanSettings, SETTINGS_KEY, type UserSettings } from '../lib/byok.ts';
+import {
+  cleanSettings, exportSettings, parseSettingsImport, SETTINGS_KEY, type UserSettings,
+} from '../lib/byok.ts';
 
 /** 用 Map 造一个「内存版 localStorage」，满足 StorageLike 的三个方法 */
 function memoryStorage() {
@@ -50,6 +54,7 @@ function sample(): UserSettings {
     tavilyApiKey: 'tvly-demo',
     limits: { roundtableOutputTokens: 2000 },
     imageProviders: [],
+    quietMode: false,
   };
 }
 
@@ -189,4 +194,60 @@ test('HTTP 客户端 delete ≈ DELETE；失败响应与断网都有中文提示
   const netRes = await createHttpSettingsClient('/api/settings', offline).get();
   assert.equal(netRes.status, 503);
   assert.ok(netRes.error.includes('连不上'));
+});
+
+// ── 以下验证「安静模式」与「将来上传密钥」的形状 ──────────────
+
+test('cleanSettings 给安静模式补默认值，且只认布尔 true', () => {
+  assert.equal(cleanSettings(null).quietMode, false);
+  assert.equal(cleanSettings({ quietMode: true }).quietMode, true);
+  // 手改 localStorage 塞进来的字符串 / 数字都不算数，避免奇怪类型流进界面
+  assert.equal(cleanSettings({ quietMode: 'true' }).quietMode, false);
+  assert.equal(cleanSettings({ quietMode: 1 }).quietMode, false);
+});
+
+test('本地信封不带 keyPolicy：表示这份没打算离开本机', () => {
+  const envelope = JSON.parse(encodeSettings(sample()));
+  assert.equal(envelope.version, SETTINGS_ENVELOPE_VERSION);
+  assert.equal('keyPolicy' in envelope, false);
+  assert.equal('meta' in envelope, false);
+});
+
+test('buildUploadEnvelope 带 keyPolicy / 时间戳，且保留完整密钥', () => {
+  // 用户明确「后面要是有后端的话也要上传」，所以上传信封不做脱敏
+  const env = buildUploadEnvelope(sample(), 1_700_000_000_000);
+  assert.equal(env.version, SETTINGS_ENVELOPE_VERSION);
+  assert.equal(env.keyPolicy, 'cloud-upload');
+  assert.equal(env.meta?.updatedAt, 1_700_000_000_000);
+  assert.equal(env.data.providers[0].apiKey, 'sk-demo-1234');
+  assert.equal(env.data.tavilyApiKey, 'tvly-demo');
+});
+
+test('keyPresence 只报「有几把」，绝不回显密钥内容', () => {
+  const p = keyPresence(sample());
+  assert.deepEqual(p, { chatProviders: 1, imageProviders: 0, tavily: true, hasAny: true });
+  // 序列化后的摘要也不该出现任何 key 的字面值 —— 这是「可审计但不泄露」的边界
+  assert.equal(JSON.stringify(p).includes('sk-demo-1234'), false);
+  assert.equal(JSON.stringify(p).includes('tvly-demo'), false);
+  assert.equal(keyPresence(cleanSettings(null)).hasAny, false);
+});
+
+test('HTTP 客户端 put 提交的是上传信封（含 keyPolicy 与完整 key）', async () => {
+  const { fetcher, calls } = fakeFetch(200, encodeSettings(sample()));
+  await createHttpSettingsClient('/api/settings', fetcher).put(sample());
+  const sent = JSON.parse(calls[0].body!);
+  assert.equal(sent.keyPolicy, 'cloud-upload');
+  assert.equal(typeof sent.meta.updatedAt, 'number');
+  assert.equal(sent.data.providers[0].apiKey, 'sk-demo-1234');
+});
+
+test('脱敏导出保留安静模式偏好，但抹掉所有密钥', () => {
+  const text = exportSettings({ ...sample(), quietMode: true }, false);
+  const parsed = JSON.parse(text);
+  assert.equal(parsed.settings.quietMode, true);
+  assert.equal(parsed.settings.providers[0].apiKey, '');
+  assert.equal(parsed.settings.tavilyApiKey, '');
+  assert.equal(text.includes('sk-demo-1234'), false);
+  // 导入回来仍走 cleanSettings，界面偏好不会丢
+  assert.equal(parseSettingsImport(text)!.quietMode, true);
 });

@@ -29,6 +29,16 @@
  * （详见 components/convergence.tsx 与 lib/convergence.ts）；机器协议原文
  * 会从汇总正文剥掉，导出文档也不再带上它（第 3 小步改由结构化段落代替）。
  *
+ * 【安静模式（当初清单里的「0 号元功能」）】
+ * settings.quietMode 为 true 时，用条件渲染收起上面这些分析卡与统计徽章
+ * （预算预演 / 证据账本 / 分歧矩阵 / 发送前一眼 / 用量 / 工具统计 / 首字延迟 /
+ * 运行统计 / 事件时间线 / 模式标记），界面退回纯聊天。
+ * 它**只改 JSX 长什么样**：数据照常收集、localStorage 照常写、请求与 useChat
+ * 链路一行未动，关掉开关后界面与记录原样回来，所以不会「弄巧成拙」。
+ * 钉住、复制、重新生成、目录、导入导出与图片 / 设置入口都保留。
+ * 右上角按钮与 /settings 页的开关都走 settingsClient 写回同一份 UserSettings，
+ * 不会出现两处各存一个布尔值、将来接云端还要翻两遍的情况。
+ *
  * 【'use client' 是什么意思】
  * Next.js 默认把组件放在服务端渲染。但这里要用 useState、useEffect、
  * localStorage、事件点击，这些都只能在浏览器里跑，所以第一行必须写
@@ -647,6 +657,10 @@ export default function Home() {
    * 全部是从 state 算出来的派生值，不新增 useState。
    */
   const lim = settings.limits;
+  // 安静模式：从同一份设置里读出来的界面偏好（不是新的 state，所以不会和设置页漂移）。
+  // true 时下面那一批「分析卡 / 统计徽章」整块不渲染，界面退回纯聊天；
+  // 数据收集、localStorage 写入、请求逻辑一行都不改，关掉就原样回来。
+  const quiet = settings.quietMode;
   const maxInputChars = limitOf(lim, 'maxInputChars');
   const maxDraftChars = limitOf(lim, 'maxDraftChars');
   const maxAnchors = limitOf(lim, 'maxAnchors');
@@ -689,6 +703,9 @@ export default function Home() {
   // 导入结果的一句话提示（成功 / 失败原因）。这是本功能唯一新增的 state：
   // 文件读完了总得告诉用户成没成，不能只写 console；3 秒后自动清空。
   const [importHint, setImportHint] = useState('');
+  // 安静模式快捷开关的失败提示：成功不需要提示（界面自己会变），
+  // 失败才说一句中文，并且 3 秒后消失，不常驻占地方。
+  const [quietHint, setQuietHint] = useState('');
   // 上一次请求从响应头读回来的统计（限流剩余、RAG 命中、裁剪条数……）。
   // 只在「发送前一眼」和事件时间线里展示，不参与发送逻辑，也不写进请求体。
   // null = 这次打开页面还没发过请求，界面要显示「上次：—」而不是编个 0。
@@ -1232,6 +1249,29 @@ export default function Home() {
   }
 
   /**
+   * toggleQuiet()：聊天页右上角的「安静模式」快捷开关。
+   *
+   * 【为什么走设置接口层】安静模式和厂商 / 密钥 / 限制一样属于「设置」，
+   * 存同一份 UserSettings。若在这里另开一个 localStorage 布尔值，
+   * 就会重新出现「读写散落各处、将来接云端要翻好几处」的老问题，
+   * 也和刚做的「仿接口形式」相冲突。所以一律 settingsClient.put() 写回，
+   * /settings 页读的是同一份，两边永远一致，将来启用云端实现也自动跟着走。
+   *
+   * 【只改一个字段】用展开写法保留其余设置，put 内部会再 cleanSettings 洗一遍；
+   * 失败给中文提示且**不改界面状态**，避免「看着切换了其实没存下」的错觉。
+   */
+  async function toggleQuiet() {
+    const res = await settingsClient.put({ ...settings, quietMode: !settings.quietMode });
+    if (!res.ok) {
+      setQuietHint(res.error || '切换安静模式失败，请到设置页重试。');
+      window.setTimeout(() => setQuietHint(''), 3000);
+      return;
+    }
+    setQuietHint('');
+    setSettings(res.settings);   // 用接口层返回的「真正存下」的那份
+  }
+
+  /**
    * togglePin(message)：点消息上方的「钉住 / 取消钉住」时触发。
    *
    * 【为什么改 metadata 而不是另开一个 state 数组】
@@ -1633,16 +1673,22 @@ export default function Home() {
             放在侧栏底部而不是消息操作栏：它描述的是「整个会话」，
             不是某一条消息。border-t 只是一条视觉分隔线。 */}
         <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
-          <div className="text-zinc-500">本会话累计</div>
-          {/* 一轮有账单都没记到（新会话 / 老消息 / 厂商不返回用量）时，
-              显示一句说明而不是刺眼的 0，比留一片空白清楚。 */}
-          {sessionTotal.rounds > 0 ? (
-            <div className="text-zinc-400">
-              {sessionTotal.total} tokens · {sessionTotal.rounds} 轮
-              <span className="opacity-70">（输入 {sessionTotal.input} / 输出 {sessionTotal.output}）</span>
-            </div>
-          ) : (
-            <div className="text-zinc-400 opacity-70">暂无用量记录</div>
+          {/* 安静模式收起「累计统计」这一小段，但下面的导出 / 导入按钮照常保留：
+              它们是功能入口不是分析卡，界面退回纯聊天也不能把备份能力藏掉。 */}
+          {!quiet && (
+            <>
+              <div className="text-zinc-500">本会话累计</div>
+              {/* 一轮有账单都没记到（新会话 / 老消息 / 厂商不返回用量）时，
+                  显示一句说明而不是刺眼的 0，比留一片空白清楚。 */}
+              {sessionTotal.rounds > 0 ? (
+                <div className="text-zinc-400">
+                  {sessionTotal.total} tokens · {sessionTotal.rounds} 轮
+                  <span className="opacity-70">（输入 {sessionTotal.input} / 输出 {sessionTotal.output}）</span>
+                </div>
+              ) : (
+                <div className="text-zinc-400 opacity-70">暂无用量记录</div>
+              )}
+            </>
           )}
           {/* 两个导出按钮：空会话时禁用（导出一份空文件没有意义），
               生成中也禁用，避免导出到一半的流式消息。 */}
@@ -1670,27 +1716,34 @@ export default function Home() {
         {/* 运行统计（可观测性）：数据来自 /api/metrics，是「本实例本次启动以来」的累计值。
             和上面「本会话累计」的区别：一个只算当前会话，一个算整个服务进程。
             只做「首屏 + 手动刷新」，不轮询，避免无谓请求。 */}
-        <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
-          <div className="flex items-center justify-between">
-            <span className="text-zinc-500">运行统计（本实例）</span>
-            <button type="button" onClick={() => void loadMetrics()}
-              className="rounded border px-2 py-0.5 hover:text-zinc-600 dark:hover:text-zinc-200">刷新</button>
-          </div>
-          {metricsError ? (
-            <div className="text-zinc-400 opacity-70">指标接口暂不可用</div>
-          ) : metrics ? (
-            <div className="text-zinc-400">
-              <div>请求 {metrics.requests} · 成功 {metrics.ok} · 失败 {metrics.errors} · 挡下 {metrics.blocked}</div>
-              <div className="opacity-80">{metrics.totalTokens} tokens · 降级 {metrics.fallbacks} 次 · 发言 {metrics.turns} 块</div>
+        {/* 运行统计整块属于「统计徽章」，安静模式收起。
+            注意只是不渲染：loadMetrics() 的读取副作用照旧，退出安静模式立刻有数。 */}
+        {!quiet && (
+          <div className="mt-1 flex flex-col gap-1 border-t pt-2 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="text-zinc-500">运行统计（本实例）</span>
+              <button type="button" onClick={() => void loadMetrics()}
+                className="rounded border px-2 py-0.5 hover:text-zinc-600 dark:hover:text-zinc-200">刷新</button>
             </div>
-          ) : (
-            <div className="text-zinc-400 opacity-70">读取中…</div>
-          )}
-        </div>
+            {metricsError ? (
+              <div className="text-zinc-400 opacity-70">指标接口暂不可用</div>
+            ) : metrics ? (
+              <div className="text-zinc-400">
+                <div>请求 {metrics.requests} · 成功 {metrics.ok} · 失败 {metrics.errors} · 挡下 {metrics.blocked}</div>
+                <div className="opacity-80">{metrics.totalTokens} tokens · 降级 {metrics.fallbacks} 次 · 发言 {metrics.turns} 块</div>
+              </div>
+            ) : (
+              <div className="text-zinc-400 opacity-70">读取中…</div>
+            )}
+          </div>
+        )}
 
         {/* 事件时间线：排障用，折叠展示最近若干次请求的响应头摘要。
             用原生 <details> 折叠（零新增 state），倒序显示让最新一条在最上面。
-            每条只有时间、接口、状态码与统计数字，不含对话正文与 API key。 */}
+            每条只有时间、接口、状态码与统计数字，不含对话正文与 API key。
+            安静模式下整块收起（它也是统计类卡片），但 events 仍在收集与写回，
+            退出安静模式后「最近 N 条」原样还在。 */}
+        {!quiet && (
         <details className="mt-1 rounded border px-2 py-1.5 text-xs text-zinc-500">
           <summary className="cursor-pointer">事件时间线 · 最近 {events.length} 条</summary>
           <div className="mt-2 flex max-h-40 flex-col gap-1 overflow-y-auto">
@@ -1718,6 +1771,7 @@ export default function Home() {
             圆桌接口不写裁剪头，那几项显示破折号属正常改道，不是出错。
           </p>
         </details>
+        )}
 
         {/* 图片工作台入口：出图是独立的重操作（选尺寸 / 质量 / 张数、可能等几十秒），
             做成单独页面 /image，不往 Home() 里堆表单状态，主聊天链路一行都不用改。
@@ -1739,8 +1793,20 @@ export default function Home() {
       <section className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
         <header className="flex items-center justify-between">
           <h1 className="text-xl font-semibold">StardustChat</h1>
-          {ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
+          <div className="flex items-center gap-3">
+            {/* 首字延迟属于「统计徽章」，安静模式下收起 */}
+            {!quiet && ttft !== null && <span className="text-xs text-zinc-500">首字 {ttft} ms</span>}
+            {/* 安静模式开关自己必须留着：安静模式下它就是「退出」的唯一入口。
+                文案随状态变化，不额外加第二个按钮；aria-pressed 让读屏知道当前开关状态。 */}
+            <button type="button" onClick={() => void toggleQuiet()}
+              aria-pressed={quiet}
+              className="rounded border px-2 py-1 text-xs hover:bg-zinc-50 dark:hover:bg-zinc-800">
+              {quiet ? '退出安静模式' : '安静模式'}
+            </button>
+          </div>
         </header>
+        {/* 切换失败的中文提示：放在 header 下方一行，安静模式下也能看见 */}
+        {quietHint && <div role="status" className="text-xs text-red-600 dark:text-red-400">{quietHint}</div>}
         {/* 锚点目录：长对话里按「第几轮提问」快速回看。
             用原生 <details> 折叠，展开状态由浏览器自己管，Home() 里不用加 state；
             anchors 为空（新会话 / 只有助手消息）时整块不渲染，不占地方。
@@ -1839,9 +1905,12 @@ export default function Home() {
                     <>
                       <RoundtableView parts={message.parts} />
                       {/* ② 分歧矩阵：紧跟在圆桌视图下方。组件自己判断有没有
-                          结构化清单，老消息 / 分工指派会明确标「不适用」。 */}
-                      <ConvergenceView parts={message.parts}
-                        maxItems={convergenceItems} claimChars={convergenceClaimChars} />
+                          结构化清单，老消息 / 分工指派会明确标「不适用」。
+                          它属于分析卡，安静模式下收起；圆桌发言视图本身照常显示。 */}
+                      {!quiet && (
+                        <ConvergenceView parts={message.parts}
+                          maxItems={convergenceItems} claimChars={convergenceClaimChars} />
+                      )}
                     </>
                   ) : (
                     /* 没有纯文本时不渲染空 Markdown，避免搜索期间多出一块空白 */
@@ -1874,12 +1943,16 @@ export default function Home() {
                       组件内部用 parseLedgerEvidence 清洗、verifyLedger 校验，
                       老消息 / 圆桌消息 / 坏数据会自己返回 null，这里不用写条件。
                       canReplay 用同一个 questionBefore() 判断前面有没有可重放的问题。 */}
-                  <EvidenceView
-                    raw={message.metadata?.evidence}
-                    canReplay={questionBefore(messages, i, maxInputChars).length > 0}
-                    disabled={busy}
-                    onReplay={() => replayEvidence(message.metadata?.evidence, i)}
-                  />
+                  {/* 证据账本同样是分析卡：安静模式下不渲染，
+                      但「按此配置重放」在设置页 / 退出安静模式后照常可用。 */}
+                  {!quiet && (
+                    <EvidenceView
+                      raw={message.metadata?.evidence}
+                      canReplay={questionBefore(messages, i, maxInputChars).length > 0}
+                      disabled={busy}
+                      onReplay={() => replayEvidence(message.metadata?.evidence, i)}
+                    />
+                  )}
                 </div>
 
               ) : (
@@ -1892,16 +1965,23 @@ export default function Home() {
               {/* 助手消息的底部操作栏：用量 · 工具统计 · 复制全文 · 重新生成 · 角色 · 研究模式标记 */}
               {message.role === 'assistant' && (
                 <div className="mt-1 flex flex-wrap items-center gap-3 text-xs text-zinc-400">
-                  {/* 用量：厂商没返回时整块不显示，比显示一排「—」干净 */}
-                  {message.metadata?.usage && (
-                    <span>
-                      累计 {message.metadata.usage.totalTokens ?? '—'} tokens（输入 {message.metadata.usage.inputTokens ?? '—'} / 输出 {message.metadata.usage.outputTokens ?? '—'}）
-                    </span>
-                  )}
+                  {/* 用量与工具统计属于「统计徽章」，安静模式下整组收起；
+                      下面的复制全文 / 重新生成是操作按钮，必须保留。
+                      用 <> 空标签把两个并列条件包成一组，不新增 DOM 节点。 */}
+                  {!quiet && (
+                    <>
+                      {/* 用量：厂商没返回时整块不显示，比显示一排「—」干净 */}
+                      {message.metadata?.usage && (
+                        <span>
+                          累计 {message.metadata.usage.totalTokens ?? '—'} tokens（输入 {message.metadata.usage.inputTokens ?? '—'} / 输出 {message.metadata.usage.outputTokens ?? '—'}）
+                        </span>
+                      )}
 
-                  {/* 工具调用统计：普通聊天（没调工具）时整块不显示 */}
-                  {toolSummary(message.metadata?.toolStats) && (
-                    <span>{toolSummary(message.metadata?.toolStats)}</span>
+                      {/* 工具调用统计：普通聊天（没调工具）时整块不显示 */}
+                      {toolSummary(message.metadata?.toolStats) && (
+                        <span>{toolSummary(message.metadata?.toolStats)}</span>
+                      )}
+                    </>
                   )}
 
                   {/* 复制全文：拿 message.parts 里的文本，不读 DOM */}
@@ -1921,6 +2001,10 @@ export default function Home() {
                     </button>
                   )}
 
+                  {/* 以下这一组全是「状态 / 模式徽章」，安静模式整组隐藏；
+                      用 <> 空标签包起来，不新增 DOM 节点，也不改每个徽章自己的判断。 */}
+                  {!quiet && (
+                    <>
                   {/* 这条回答是哪个角色生成的。老消息没有 preset 字段就不显示 */}
                   {message.metadata?.preset && (
                     <span className="opacity-60">· {presetLabel(message.metadata.preset)}</span>
@@ -1962,6 +2046,8 @@ export default function Home() {
                   {message.metadata?.roundtable && !message.metadata?.evidence && (
                     <span className="opacity-60">· 圆桌消息不生成证据账本（该接口自行组装提示词）</span>
                   )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -1995,15 +2081,22 @@ export default function Home() {
           {/* 发送前一眼：一行总览，所有数字都在本地算或从上次响应头读，不新增请求。
               disabled 条件与 submit() 里改道 /api/roundtable 的条件完全相同：
               真的会走圆桌时显示「不适用」，而不是给一份用不上的裁剪数字。 */}
-          <SendGlance messages={messages} draft={input} sessionTokens={sessionTotal.total}
-            lastMeta={lastMeta} disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
-          {/* budget：设置页给这家单独设的上下文上限。不传时组件用项目默认值，
-              传了以后预演和服务端 /api/chat 的 truncate 用的是同一个数字，
-              不会出现「界面说保留 3 条、服务端却裁成 2 条」的假信息。 */}
-          <ContextPreview messages={messages} draft={input}
-            budget={budgetOfSettings(settings, selected)}
-            maxPinned={maxPinned} pinnedChars={pinnedChars}
-            disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
+          {/* 「发送前一眼」与「上下文预算预演」都是分析类卡片：安静模式下一起收起，
+              输入框、发送按钮、字数提示保持原样。两块本来就不参与发送流程，
+              所以隐藏不会改变任何请求或数据，退出安静模式立刻回来。 */}
+          {!quiet && (
+            <>
+              <SendGlance messages={messages} draft={input} sessionTokens={sessionTotal.total}
+                lastMeta={lastMeta} disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
+              {/* budget：设置页给这家单独设的上下文上限。不传时组件用项目默认值，
+                  传了以后预演和服务端 /api/chat 的 truncate 用的是同一个数字，
+                  不会出现「界面说保留 3 条、服务端却裁成 2 条」的假信息。 */}
+              <ContextPreview messages={messages} draft={input}
+                budget={budgetOfSettings(settings, selected)}
+                maxPinned={maxPinned} pinnedChars={pinnedChars}
+                disabled={roundtableOn && rtModels.length >= MIN_MODELS} />
+            </>
+          )}
           <div className="flex gap-2">
             {/* aria-label 给读屏软件一个控件名：placeholder 在部分读屏里不会被当成名字。
                 min-w-0 防止窄屏时 input 把「发送」按钮挤出屏幕。

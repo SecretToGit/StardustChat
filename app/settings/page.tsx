@@ -16,9 +16,14 @@
  *   ⑤ 「限制与预算」：项目里所有写死的数值上限（圆桌单次发言输出、上下文预算、
  *      超时、限流、草稿字数、图片提示词与张数……）都登记在 lib/limits.ts，
  *      这里按分组自动生成表单，默认值一字不改，用户想调哪一项就调哪一项。
+ *   ⑥ 「界面偏好 · 安静模式」：一键收起聊天页的分析卡与统计徽章。
+ *      只是条件渲染，不改数据、不改请求，关掉就原样回来。
  *
  * 【密钥存哪、会不会泄露】
- * 全部只存**当前浏览器**的 localStorage，不上传、不写服务端文件。
+ * 当前整份设置（含密钥）只存**当前浏览器**的 localStorage，不上传、不写服务端文件。
+ * 用户已明确「后面要是有后端的话也要上传」：届时把接口层换成 HTTP 实现，
+ * 设置会随 buildUploadEnvelope() 的版本信封（带 keyPolicy 标记）一起上传，
+ * 需要同时补鉴权 / HTTPS / 服务端加密存储 / 不落日志；**现在没有启用**。
  * 收发都走 lib/settings-store.ts 的 settingsClient（仿 HTTP 的 get / put / delete）：
  * 本页不再直接碰 localStorage，将来接云端只换接口层的那一行实现，页面不动。
  * 发消息时，聊天页只会把「本次可能用到的那几家」放进请求体发给自己的服务端，
@@ -747,7 +752,29 @@ export default function SettingsPage() {
           onChange={next => setSettings(prev => ({ ...prev, limits: next }))} />
       </section>
 
-      {/* ⑥ 保存 / 导入导出 / 清空 */}
+      {/* ⑥ 界面偏好：安静模式开关。
+          它是「元功能」：把前面几批做出来的分析卡与统计徽章收进一个可选层，
+          打开后聊天页退回纯聊天。只影响渲染、不改任何数据或请求，
+          所以关掉开关后界面与记录逐行恢复原样，不会弄巧成拙。
+          字段存在 UserSettings 里、随 settingsClient 读写，
+          和密钥 / 限制 / 厂商配置是同一条设置通道，将来接云端会一起跟着走。 */}
+      <section className="mt-6 rounded border p-4">
+        <h2 className="text-base font-medium">界面偏好 · 安静模式</h2>
+        <p className="mt-1 text-xs leading-relaxed text-zinc-400">
+          打开后，聊天页收起「上下文预算预演 / 证据账本 / 分歧矩阵 / 发送前一眼」这些分析卡，
+          并隐藏用量、工具统计、首字延迟、运行统计与事件时间线等统计徽章，界面退回纯聊天。
+          只是不渲染：数据照常收集、功能照常可用，关掉立刻全部回来，不丢任何记录；
+          钉住、复制、重新生成、目录、导入导出与图片 / 设置入口都保留。
+          这里勾选后点「保存设置」生效；聊天页右上角也有同一个开关，会立即写回。
+        </p>
+        <label className="mt-3 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={settings.quietMode}
+            onChange={e => setSettings(prev => ({ ...prev, quietMode: e.target.checked }))} />
+          开启安静模式（默认关闭）
+        </label>
+      </section>
+
+      {/* ⑦ 保存 / 导入导出 / 清空 */}
       <section className="mt-6 rounded border p-4">
         <h2 className="text-base font-medium">保存到本机</h2>
         <p className="mt-1 text-xs leading-relaxed text-zinc-400">

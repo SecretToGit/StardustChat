@@ -19,10 +19,13 @@
  * 这样将来接云端时，只要把最底下 `settingsClient` 那一行换掉，
  * 页面一行都不用改 —— 这就是「仿接口的形式，为以后接云端做准备」。
  *
- * 【当前的安全红线不变（用户已确认「暂时仍只存本机」）】
- * 默认启用的是 createLocalSettingsClient()，密钥只进本机 localStorage，
- * 不会发到任何服务器。createHttpSettingsClient() 只是**预留的形状**，
- * 现在不启用；一旦启用就代表密钥会离开本机，需要另行决定加密与鉴权。
+ * 【当前的安全红线（用户 2026-12-28 明确的口径）】
+ * 「密钥目前仍只存本机，但后面要是有后端的话也要上传」。
+ * 所以默认启用的仍是 createLocalSettingsClient()，密钥只进本机 localStorage；
+ * createHttpSettingsClient() 已经把「上传含 key 的整份设置」的形状做实
+ * （buildUploadEnvelope / keyPresence），但**现在不启用**。
+ * 一旦启用就代表密钥离开本机，必须一并补鉴权、HTTPS、服务端加密存储、
+ * 不落日志、不回显、不进导出文件 —— 见 lib/byok.ts 文件头的云端版红线。
  *
  * 【版本信封是什么、为什么要它】
  * 存进 localStorage 的不是裸 UserSettings，而是
@@ -30,6 +33,7 @@
  * 外面这层叫「信封」。好处：
  *   - 将来字段改名 / 加字段，可以按 version 做迁移，不会把老数据读坏；
  *   - 云端接口可以直接返回同形状的信封，前后端一份格式；
+ *   - 上传时再补 keyPolicy / meta 两个可选字段，标记「这份含密钥、何时上传」；
  *   - decodeSettings() 同时兼容老版本写进去的「裸设置」，升级不会丢配置。
  *
  * 【为什么这里也能被 node:test 直接跑】
@@ -48,10 +52,22 @@ import { cleanSettings, SETTINGS_KEY, type UserSettings } from './byok.ts';
 /** 信封版本号：将来字段结构变了就 +1，并在 decode 里按版本迁移 */
 export const SETTINGS_ENVELOPE_VERSION = 1;
 
-/** 信封的形状。云端接口将来也返回这个形状，前后端不用各写一份 */
+/** 密钥策略标记：只有「要上传给后端」的信封才带，服务端据此识别这份含密钥 */
+export type SettingsKeyPolicy = 'cloud-upload';
+
+/**
+ * 信封的形状。云端接口将来也返回这个形状，前后端不用各写一份。
+ * - version / data：本机与云端都有；本机信封只写这两项。
+ * - keyPolicy：可选。'cloud-upload' 表示「这份是刻意上传的、data 里含明文 key」，
+ *   让后端能明确区分「普通设置同步」与「用户授权上传密钥」，便于审计与误收拦截。
+ * - meta.updatedAt：可选。上传时间戳（毫秒），由调用方传入而不是函数里现取，
+ *   这样纯函数可测试、界面渲染期调用也不会踩 react-hooks/purity 的规则。
+ */
 export type SettingsEnvelope = {
   version: number;
   data: UserSettings;
+  keyPolicy?: SettingsKeyPolicy;
+  meta?: { updatedAt: number };
 };
 
 /** 设置从哪来：本机 / 云端 / 没读到 */
@@ -106,11 +122,66 @@ function fail(status: number, error: string): SettingsResult {
  * 所以存进去的一定是可信形状（和请求体、导出文件用的是同一份清洗规则）。
  */
 export function encodeSettings(settings: UserSettings): string {
+  // 本机信封刻意只写 version + data：不带 keyPolicy，表示「这份没打算离开本机」。
   const envelope: SettingsEnvelope = {
     version: SETTINGS_ENVELOPE_VERSION,
     data: cleanSettings(settings),
   };
   return JSON.stringify(envelope);
+}
+
+/** keyPresence 的返回形状：只数「有没有」，不记录任何 key 的内容 */
+export type KeyPresence = {
+  /** 有 key 的聊天厂商家数 */
+  chatProviders: number;
+  /** 有 key 的出图厂商家数 */
+  imageProviders: number;
+  /** 是否填了 Tavily 搜索 key */
+  tavily: boolean;
+  /** 上面三项有没有任意一项为真 */
+  hasAny: boolean;
+};
+
+/**
+ * keyPresence(设置)：给「可审计」用的一份密钥存在性摘要。
+ *
+ * 【为什么需要它】用户明确说将来有后端时密钥也要上传。上传前后总要能回答
+ * 「这份设置里到底带了几把 key」，但回答的方式**绝不能把 key 内容打印出来**
+ * （日志、响应头、界面提示都不行）。所以这里只返回数量与布尔值，
+ * 服务端或界面拿去做「本次同步涉及 2 把 key」这类提示就够了。
+ * 先 cleanSettings 再统计：坏字段、停用厂商、越界值都不会混进摘要。
+ */
+export function keyPresence(settings: UserSettings): KeyPresence {
+  const s = cleanSettings(settings);
+  const chatProviders = s.providers.filter(p => Boolean(p.apiKey)).length;
+  const imageProviders = s.imageProviders.filter(p => Boolean(p.apiKey)).length;
+  const tavily = Boolean(s.tavilyApiKey);
+  return {
+    chatProviders,
+    imageProviders,
+    tavily,
+    hasAny: chatProviders > 0 || imageProviders > 0 || tavily,
+  };
+}
+
+/**
+ * buildUploadEnvelope(设置, 时间戳)：构造「将来上传给后端」的那份信封。
+ *
+ * 用户已明确「后面要是有后端的话也要上传」密钥，所以 data 里**保留完整 key**，
+ * 不做脱敏；同时打上 keyPolicy 标记与更新时间，让后端知道这是用户授权的上传、
+ * 而不是一次误把本机设置同步出去。时间戳由调用方传入（默认 Date.now()），
+ * 方便单元测试固定数值，也避免纯函数内部偷偷读当前时间。
+ *
+ * 注意：它只是「造好要发的东西」，**不发请求**；真正发送在
+ * createHttpSettingsClient() 的 put 里。当前那个客户端未启用。
+ */
+export function buildUploadEnvelope(settings: UserSettings, now = Date.now()): SettingsEnvelope {
+  return {
+    version: SETTINGS_ENVELOPE_VERSION,
+    data: cleanSettings(settings),
+    keyPolicy: 'cloud-upload',
+    meta: { updatedAt: now },
+  };
 }
 
 /**
@@ -206,7 +277,7 @@ export function createLocalSettingsClient(storage?: StorageLike): SettingsClient
  *
  * 它和本地实现满足同一个 SettingsClient 接口：
  *   GET    endpoint        → 取信封
- *   PUT    endpoint        → 提交 { version, data } 整份覆盖
+ *   PUT    endpoint        → 提交 buildUploadEnvelope() 造出的整份信封（含 key）
  *   DELETE endpoint        → 删掉云端设置
  * 返回的 SettingsResult 与本地版一模一样，页面无感。
  *
@@ -214,9 +285,12 @@ export function createLocalSettingsClient(storage?: StorageLike): SettingsClient
  * 还可能和本地版的错误处理不一致。把形状先摆好，等于把「替换点」固定下来。
  * fetcher 可注入，是为了单元测试用假 fetch 验证 GET/PUT/DELETE 形状。
  *
- * ⚠️ 安全提醒：启用它 = 密钥离开本机。用户当前明确选择「暂时仍只存本机」，
- * 所以下面 settingsClient 仍然指向本地实现；真要切换时需要一并处理
- * 鉴权、传输加密、服务端不落日志等红线（见 lib/byok.ts 文件头）。
+ * 用户 2026-12-28 已明确「后面要是有后端的话也要上传」密钥，所以 PUT 走
+ * buildUploadEnvelope（带 keyPolicy 与完整 key），而不是脱敏后的数据。
+ *
+ * ⚠️ 安全提醒：启用它 = 密钥离开本机。当前只是**预留且已写好上传形状**的实现，
+ * 下面 settingsClient 仍然指向本地实现；真要切换时需要一并处理
+ * 鉴权、HTTPS、服务端加密存储、不落日志、不回显等红线（见 lib/byok.ts 文件头）。
  */
 export function createHttpSettingsClient(
   endpoint: string,
@@ -248,10 +322,9 @@ export function createHttpSettingsClient(
 
   return {
     get: () => request('GET'),
-    put: (next) => request('PUT', {
-      version: SETTINGS_ENVELOPE_VERSION,
-      data: cleanSettings(next),
-    }),
+    // 用统一的上传信封构造：保留完整 key + 打 keyPolicy 标记 + 记时间戳。
+    // 「上传什么」只有这一处定义，将来加字段或改策略不用翻到请求细节里改。
+    put: (next) => request('PUT', buildUploadEnvelope(next)),
     delete: () => request('DELETE'),
   };
 }
@@ -260,6 +333,7 @@ export function createHttpSettingsClient(
  * 当前生效的设置接口：整个项目只有这一行决定「设置存哪」。
  * 将来接云端时，把它换成
  *   createHttpSettingsClient('/api/settings')
- * 即可，三个页面、清洗规则、导出导入都不用动。
+ * 即可，三个页面、清洗规则、导出导入都不用动；安静模式这类界面偏好也会跟着走。
+ * 按用户新口径，那一刻密钥会随上传信封一起到后端，记得先补齐云端版红线。
  */
 export const settingsClient: SettingsClient = createLocalSettingsClient();
